@@ -197,5 +197,7 @@ if __name__ == "__main__":
         # Pre-warm service before registering with RunPod serverless queue
         get_service()
         configure_delivery_retry()
+        from qwen_worker.delivery import install_delivery_adapter
+        install_delivery_adapter()
         runpod.serverless.start({"handler": serverless_handler})
 

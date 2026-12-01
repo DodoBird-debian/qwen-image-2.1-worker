@@ -873,11 +873,11 @@ The Turbo checkpoint's observed `sample_sigmas` are:
 
 The Turbo card says the saved schedule is loaded automatically by compatible
 Diffusers and that `num_inference_steps` alone does not override it. It requires
-pipeline-configured sigma support from Diffusers PR #14950. The worker's pinned
-pipeline does not contain that configuration path: changing to Turbo requires
-reviewing the checkpoint revision **and** the pipeline version, not merely the
-model-name string. These Turbo values are separately sourced and do not replace
-the base scheduler specification above. [S18]
+pipeline-configured sigma support from Diffusers PR #14950. The original
+pipeline examined here lacked that path. The current worker pins a newer
+Diffusers revision and supports the saved Turbo schedule alongside Base.
+These Turbo values are separately sourced from the Base scheduler specification
+above. [S18] · [Current Turbo runtime](docs/turbo.md)
 
 ## 15. What the public evidence does not establish
 

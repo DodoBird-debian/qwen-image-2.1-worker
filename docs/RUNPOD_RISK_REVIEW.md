@@ -1,8 +1,57 @@
 # API-frozen code, cost and failure review
 
-Implementation update: see [the fixes and verification](FIXES_IMPLEMENTED.md)
-for the current behavior. The findings and original observations below describe
-the pre-fix worker. The VRAM table now also includes the final output-aware route.
+The findings and original observations below describe the pre-fix worker.
+The [frozen fixes and verification](#frozen-fixes-and-verification) record
+what shipped in `99c28f5`. The [worker README](../README.md) documents current
+delivery and cache provisioning. The VRAM table also includes the frozen
+output-aware route.
+
+## Frozen fixes and verification
+
+Revision `99c28f5` preserved public request and response fields, defaults,
+seeds, count, dimensions, format, quality, and alpha for successful delivery.
+It retained the model pins and inference path and added CPU preflight
+independent of `MEMORY_GUARD`. The processor validates emitted RoPE indices
+in the ranges 0–8191 and −1024 to −1 for both CFG branches, including
+transparency text, the empty-negative-prompt substitution, and resized
+reference grids. Invalid layouts fail before conditioning without prompt
+truncation. Invalid UTF-8 and malformed PNG metadata become input errors.
+The malformed-input regressions make zero pipeline calls and a valid next job
+still succeeds. Runtime failures and CUDA OOM retain refresh behavior.
+
+The container includes the benchmark inputs and lists all 48 cases without
+CUDA. Complete cached snapshots require no write or network access to discover.
+During explicit model provisioning, only permission errors trigger the writable
+cache fallback. Disk-full and non-permission failures keep separate diagnostics.
+
+The frozen transport used a conservative bound to choose a generation route.
+For metadata-free RGB(A) PNG, the estimate accounts for four channels, scanline
+filters, general zlib/zlib-ng expansion, PNG chunks, base64, and the JSON
+envelope. Pillow uses compression memory level 9, so the tighter default-memory
+bound does not apply. Unsupported encoder configurations and WebP/JPEG batches
+use sequential generation. The exact serialized limit decides delivery.
+Strict worst-case request rejection and stronger-compression retries were not
+adopted. Four compressible 1024-square outputs passed with alpha and seed wrap
+preserved. A high-entropy overflow on the first output stopped a four-image
+batch after one call. Even a single output can exceed the cap. On the 80 GiB
+fixture, the bound changes the 13 parallel, six sequential and five rejected
+routes to 19 sequential and five rejected. Different physical batch sizes can
+produce numeric differences on GPUs.
+
+The current worker routes by VRAM and fits encoded results afterward. Its
+response can include reduced dimensions or quality, JPEG fallback with
+flattened alpha, or fewer images. These changes are reported in delivery
+metadata. [Current delivery behavior](../README.md#output)
+
+All 78 frozen CPU regressions passed, including a run with pinned packages and
+PyTorch 2.8.0 CPU. The processor check rejected the documented 10,008-position
+positive and negative layouts and matched 20 upstream CPU masks, four
+boundaries, 200 upstream index comparisons, and 1,000 resize comparisons.
+The processor check verifies source and tokenizer hashes and runs upstream
+RoPE arithmetic using fixture encoder data. The original checks used no real
+GPU inference. [Original frozen fix record and commands](https://github.com/DodoBird-debian/qwen-image-2.1-worker/blob/99c28f5d8a7fe0a5fa489ef4d619b1453198fccb/docs/FIXES_IMPLEMENTED.md) · [Original proposal](https://github.com/DodoBird-debian/qwen-image-2.1-worker/blob/09d4b5414025f706b6b2b22bb727e56d44c0ae56/docs/API_FROZEN_FIX_PROPOSAL.md) · [After-fix observations](vram/fail_closed_after_fixes.json) · [Recorded preflight verification](vram/preflight_verification.json)
+
+## Pre-fix review
 
 Reviewed 2026-10-17 at worker commit `de63e15`. No handler, request schema,
 runtime placement, inference implementation or response fields were changed.
@@ -156,6 +205,12 @@ logits and disabled encoder autoregressive cache are already present. Adding
 those again is not a new optimization. No speedup percentage is claimed without
 measurements. The pinned pipeline and DiT source links above establish the
 candidate locations; these rows are proposals, not implemented changes.
+
+## Optimization and measurement baseline
+
+The original optimization review documented job-local reuse of prompt embeddings and deterministic reference latents, final-position-only LM logits, disabled encoder autoregressive caching, and VAE slicing and tiling. The DiT still makes one physical prefix KV copy per output and per applicable CFG branch. The architecture reference and 48-case matrix preserve the formulas and case values.
+
+The earlier worker could miss an early allocation peak by resetting CUDA peak counters for every pipeline call. The current worker tracks maxima over the whole job. The measurement harness keeps warmed and cold runs separate and distinguishes allocated, reserved and externally sampled process memory. Optional phase profiling inserts its own synchronization without changing primary runs. No actual GPU peaks were recorded for the 48 cases. [Original optimization review](https://github.com/DodoBird-debian/qwen-image-2.1-worker/blob/09d4b5414025f706b6b2b22bb727e56d44c0ae56/OPTIMIZATION_REVIEW.md) · [Architecture](../QWEN_IMAGE_2_1_ARCHITECTURE.md) · [Measurement protocol](VRAM_MEASUREMENT.md)
 
 ## Reproduction and limits
 

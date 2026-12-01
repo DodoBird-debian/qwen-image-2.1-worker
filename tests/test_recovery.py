@@ -42,10 +42,10 @@ class RecoveryTests(unittest.TestCase):
         with patch("qwen_worker.service.encode_image", side_effect=encode):
             result = service.handle(job)
         self.assertEqual(calls, [[42, 43, 44, 45]])
-        self.assertEqual([image["seed"] for image in result["images"]], [42, 43, 45])
+        self.assertEqual([image["seed"] for image in result["images"]], [42, 43, 44, 45])
         self.assertFalse(result.get("refresh_worker"))
-        self.assertTrue(result["delivery"]["partial"])
-        self.assertIn("Could not encode seeds: 44.", result["delivery"]["warnings"])
+        self.assertFalse(result["delivery"]["partial"])
+        self.assertTrue(all(row["returned"] for row in result["delivery"]["seeds"]))
         for image in result["images"]:
             with Image.open(io.BytesIO(base64.b64decode(image["image_base64"]))) as decoded:
                 self.assertEqual(decoded.getpixel((0, 0)), (image["seed"], 0, 0))

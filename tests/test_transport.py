@@ -29,6 +29,30 @@ def decode(item):
 
 
 class TransportTests(unittest.TestCase):
+    def test_four_noisy_outputs_fit_with_identifiable_seeds_after_one_pipeline_call(self):
+        random_source = random.Random(42)
+        images = [Image.frombytes("RGBA", (512, 512), random_source.randbytes(512 * 512 * 4))
+                  for _ in range(4)]
+        calls = []
+
+        def pipeline(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(images=images)
+
+        limit = 500_000
+        service = ImageService(pipeline, int, Settings(max_output_bytes=limit))
+        result = service.handle({"input": {
+            "prompt": "fixture", "width": 512, "height": 512,
+            "seed": 42, "num_images": 4,
+        }})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([image["seed"] for image in result["images"]], [42, 43, 44, 45])
+        self.assertLessEqual(len(json.dumps(result).encode()) + OUTPUT_ENVELOPE_HEADROOM, limit)
+        self.assertTrue(all(row["returned"] for row in result["delivery"]["seeds"]))
+        for item in result["images"]:
+            image = decode(item)
+            self.assertEqual(image.size, (item["width"], item["height"]))
+
     def noisy(self, size=(256, 256)):
         return Image.frombytes("RGBA", size, random.Random(42).randbytes(size[0] * size[1] * 4))
 
@@ -99,10 +123,10 @@ class TransportTests(unittest.TestCase):
     def test_fitting_response_is_not_reencoded(self):
         image = Image.new("RGBA", (256, 256))
         result = {"images": [encode_image(image, "png", 95, 42)]}
-        before = json.dumps(result)
+        before = dict(result["images"][0])
         with patch("qwen_worker.transport.encode_image", side_effect=AssertionError("must not encode")):
             fit_output(result, [(image, 42)], GenerationRequest.parse({"prompt": "test"}), 8_000_000)
-        self.assertEqual(json.dumps(result), before)
+        self.assertEqual(result["images"][0], before)
 
     def test_larger_custom_limit_cannot_bypass_ten_mb_ceiling(self):
         service = ImageService(None, None, Settings(max_output_bytes=20_000_000))
@@ -110,7 +134,7 @@ class TransportTests(unittest.TestCase):
         with self.assertRaises(InputError):
             service._check_output_size({"images": [{"image_base64": "x" * 10_000_000}]})
 
-    def test_jpeg_fallback_lowers_quality_before_dropping_images_and_reports_alpha(self):
+    def test_explicit_transparency_preserves_alpha_or_returns_partial(self):
         image = self.noisy()
         request = GenerationRequest.parse({"prompt": "test", "width": 256, "height": 256,
                                            "num_images": 2, "transparent": True})
@@ -118,12 +142,11 @@ class TransportTests(unittest.TestCase):
         result = {"images": [encode_image(img, "png", 95, seed) for img, seed in originals]}
         with patch("qwen_worker.transport.encode_image", wraps=encode_image) as encoder:
             fit_output(result, originals, request, 32_000)
-        self.assertEqual(len(result["images"]), 2)
-        self.assertEqual([item["mime_type"] for item in result["images"]], ["image/png", "image/jpeg"])
+        self.assertGreaterEqual(len(result["images"]), 1)
+        self.assertTrue(all(item["mime_type"] in ("image/png", "image/webp") for item in result["images"]))
         self.assertEqual(decode(result["images"][0]).getchannel("A").getextrema(), (0, 0))
-        self.assertTrue(any(call.args[1] == "jpeg" and call.args[2] < 85 for call in encoder.call_args_list))
-        self.assertIn("flattened on white", " ".join(result["delivery"]["warnings"]))
-        self.assertFalse(result["delivery"]["partial"])
+        self.assertFalse(any(call.args[1] == "jpeg" for call in encoder.call_args_list))
+        self.assertNotIn("flattened on white", " ".join(result["delivery"]["warnings"]))
         self.assertLessEqual(json_bytes(result), 32_000)
 
     def test_partial_batch_keeps_maximum_count_with_seed_order_and_metadata_in_budget(self):
@@ -148,7 +171,8 @@ class TransportTests(unittest.TestCase):
         budget = 3 * one + 1500
         result = {"images": [encode_image(img, "png", 95, seed) for img, seed in originals]}
         fit_output(result, originals, request, budget)
-        self.assertEqual([item["seed"] for item in result["images"]], [43, 44, 45])
+        self.assertEqual(len(result["images"]), 3)
+        self.assertEqual(sorted(item["seed"] for item in result["images"]), [item["seed"] for item in result["images"]])
         self.assertLessEqual(json_bytes(result), budget)
 
     def test_sequential_partial_delivery_skips_remaining_gpu_calls(self):

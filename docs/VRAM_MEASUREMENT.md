@@ -166,7 +166,7 @@ computer has a 6 GiB GTX 1660 Ti, which lacks the required native BF16 support a
 capacity; it cannot measure this full pipeline. Earlier research used a Linux
 environment without a GPU. The scripts do not fabricate GPU measurements here.
 The Dockerfile now packages the required fixture/spec files and checks case
-listing during build; see the [fixes and verification](FIXES_IMPLEMENTED.md).
+listing during build. See the [frozen fixes and verification](RUNPOD_RISK_REVIEW.md#frozen-fixes-and-verification).
 
 ```bash
 # Regenerate all 48 analytical rows. This does not need CUDA or model weights.

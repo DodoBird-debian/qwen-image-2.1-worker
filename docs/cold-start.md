@@ -21,13 +21,14 @@ these lines do not separate cache restoration, layer extraction, storage
 contention, or other host-side work. Do not label it a model download or a Python
 restart without additional evidence.
 
-The deployed tag identifies `99c28f5`; the newer local worker commits are not in
-that image. Compared with its parent `54ce8e2`, that revision keeps the same base
-image declaration and dependency pins, and adds about 600 KiB of docs and small
-diagnostic scripts plus a build-only benchmark listing. No models are baked
-into either image. This source comparison does not establish that their actual
-base/dependency layer digests or built image sizes are identical: the base tag
-is mutable and the registry manifests were not available for comparison.
+The deployed tag identifies `99c28f5`. That image predates the newer worker
+commits. Compared with the earlier implementation baseline `54ce8e2`, that
+revision keeps the same base image declaration and dependency pins. It adds
+about 600 KiB of docs and small diagnostic scripts plus a build-only benchmark
+listing. Neither image contains model weights. The immediate parent of
+`99c28f5` is `de63e15`. Actual base and dependency layer digests and built image
+sizes remain unknown because the base tag is mutable and the registry manifests
+were unavailable for comparison.
 
 For this specific delay, prioritize preserving/reusing prepared workers through
 FlashBoot, and compare image digests, compressed/unpacked layer sizes, GPU host,

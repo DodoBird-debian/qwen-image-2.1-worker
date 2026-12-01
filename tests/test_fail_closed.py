@@ -214,7 +214,7 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(calls[0]["generator"], [MAX_SEED, 0, 1, 2])
         self.assertEqual(calls[0]["num_images_per_prompt"], 4)
         self.assertEqual(len(result["images"]), 4)
-        self.assertEqual(set(result), {"model", "revision", "parameters", "images", "inference_seconds"})
+        self.assertEqual(set(result), {"model", "revision", "parameters", "images", "inference_seconds", "delivery"})
         for item in result["images"]:
             self.assertEqual(set(item), {"image_base64", "mime_type", "width", "height", "seed"})
             image = Image.open(io.BytesIO(base64.b64decode(item["image_base64"])))

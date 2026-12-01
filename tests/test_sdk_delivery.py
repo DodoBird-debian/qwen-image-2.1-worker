@@ -48,6 +48,7 @@ class ResultDeliveryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(handler, "get_service", return_value=service), \
                 patch.object(rp_http, "FibonacciRetry", rp_http.FibonacciRetry), \
                 patch.object(rp_http, "_transmit", rp_http._transmit), \
+                patch("qwen_worker.delivery.logger.info") as delivery_info, \
                 patch.object(handler.logger, "info") as info:
             handler.configure_delivery_retry()
             await rp_job.handle_job(session, {"handler": handler.serverless_handler}, job)
@@ -59,6 +60,8 @@ class ResultDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(entry["output"] == attempts[0]["output"] for entry in attempts))
             acknowledgements = [call for call in info.call_args_list
                                 if "RunPod acknowledged result upload" in call.args[0]]
+            acknowledgements += [call for call in delivery_info.call_args_list
+                                 if "RunPod acknowledged result upload" in call.args[0]]
             # Other startup tests can wrap the SDK transmitter earlier in this process.
             self.assertGreaterEqual(len(acknowledgements), 2)
             self.assertTrue(all(call.args[1] == job["id"] for call in acknowledgements))

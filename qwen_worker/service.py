@@ -13,7 +13,7 @@ from qwen_worker.config import Settings
 from qwen_worker.images import decode_images, encode_image
 from qwen_worker.memory import GIB, MemoryEstimate, estimate, text_token_bound
 from qwen_worker.requests import MAX_SEED, GenerationRequest, InputError
-from qwen_worker.transport import MAX_INLINE_BYTES, fit_output, json_bytes
+from qwen_worker.transport import MAX_INLINE_BYTES, fit_output, json_bytes, seed_outcomes
 from qwen_worker.recovery import open_job, load_result, save_image, save_result, atomic_write
 import json
 import hashlib
@@ -105,9 +105,9 @@ class ImageService:
         return size
 
     def _fit_output(self, result: dict, originals: list, request: GenerationRequest,
-                    *, final: bool = True, generation_failed: bool = False) -> int:
+                    *, final: bool = True, generation_failed: bool = False, stop_event=None) -> int:
         budget = min(self.settings.max_output_bytes, MAX_INLINE_BYTES) - OUTPUT_ENVELOPE_HEADROOM
-        return fit_output(result, originals, request, budget, final=final, generation_failed=generation_failed)
+        return fit_output(result, originals, request, budget, final=final, generation_failed=generation_failed, stop_event=stop_event)
 
     def _append_images(self, encoded: list, output, seeds: list[int],
                        request: GenerationRequest, originals: list, recovery=None,
@@ -119,6 +119,7 @@ class ImageService:
         started = time.perf_counter()
         failed = []
         for image, seed in zip(images, seeds):
+            originals.append((image, seed))
             try:
                 save_image(recovery, image, seed)
             except Exception:
@@ -131,7 +132,6 @@ class ImageService:
                 logger.exception("Encoding failed for seed %s", seed)
                 failed.append(seed)
                 continue
-            originals.append((image, seed))
             encoded.append(entry)
         logger.info("Output encoding: %d image(s), %.3fs", len(seeds), time.perf_counter() - started)
         return failed
@@ -235,7 +235,7 @@ class ImageService:
                     groups = [missing] if can_parallel and missing else [[seed] for seed in missing]
                     if not groups and encoded:
                         candidate = {**result, "images": encoded.copy(), "inference_seconds": 0.0}
-                        response_bytes = self._fit_output(candidate, originals, request)
+                        response_bytes = self._fit_output(candidate, originals, request, stop_event=stop_event)
                         result = candidate
                         try:
                             save_result(recovery, result)
@@ -270,7 +270,7 @@ class ImageService:
                             try:
                                 failed_seeds = self._append_images(encoded, output, group, request, originals,
                                                                    recovery, recovery_errors)
-                                if failed_seeds and not encoded:
+                                if failed_seeds and not originals:
                                     raise InputError(f"Could not encode output seeds {failed_seeds}")
                                 # Fit each pass from original encodings. A previously shrunken
                                 # image can otherwise leave a later image at full resolution.
@@ -278,8 +278,10 @@ class ImageService:
                                              "inference_seconds": round(inference_seconds, 3)}
                                 response_bytes = self._fit_output(candidate, originals, request,
                                                                   final=index == len(groups),
-                                                                  generation_failed=bool(failed_seeds))
+                                                                  generation_failed=bool(failed_seeds), stop_event=stop_event)
                                 result = candidate
+                                failed_seeds = [seed for seed in (failed_seeds or [])
+                                                if seed not in {image["seed"] for image in result["images"]}]
                                 if len(originals) == request.num_images and not failed_seeds and not recovery_errors:
                                     try:
                                         save_result(recovery, result)
@@ -328,7 +330,7 @@ class ImageService:
                         delivery["warnings"].append(warning)
                     if failed_seeds:
                         delivery["warnings"].append(f"Could not encode seeds: {', '.join(map(str, failed_seeds))}.")
-                    response_bytes = self._check_output_size(result)
+                    response_bytes = json_bytes(result)
                 if recovery_errors:
                     delivery = result.setdefault("delivery", {
                         "requested_images": request.num_images,
@@ -337,7 +339,24 @@ class ImageService:
                         "warnings": [],
                     })
                     delivery["warnings"].append("Recovery storage failed for this job. Download the inline results.")
-                    response_bytes = self._check_output_size(result)
+                    response_bytes = json_bytes(result)
+                failed_seeds = failed_seeds or []
+                generated = {seed for _, seed in originals} | set(failed_seeds)
+                saved = {entry["seed"] for entry in recovery[1]["images"]} if recovery else set()
+                result.setdefault("delivery", {}).update(
+                    requested_images=request.num_images,
+                    returned_images=len(result["images"]),
+                    partial=len(result["images"]) < request.num_images,
+                    seeds=seed_outcomes(request, generated,
+                        {image["seed"] for image in result["images"]}, saved, failed_seeds))
+                # Repack after final warnings and per-seed recovery metadata.
+                response_bytes = self._fit_output(result, originals, request,
+                    generation_failed=generation_failed, stop_event=stop_event)
+                if recovery and len(generated) == request.num_images and not recovery_errors:
+                    try:
+                        save_result(recovery, result)
+                    except OSError:
+                        logger.exception("Could not save final recovery result")
                 check_stop(stop_event)
                 succeeded = True
             except GenerationStopped as error:

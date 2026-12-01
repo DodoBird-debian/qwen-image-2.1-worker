@@ -338,3 +338,42 @@ python scripts/client.py --recover-worker JOB_ID --recovery-dir /mnt/qwen-recove
 The second command reads original PNGs from a private mount and verifies their
 checksums. It works independently of Runpod status retention and uses the
 operator's filesystem permissions.
+
+## Compression delivery metadata
+
+Each successful result includes `delivery.seeds`, in request order. Seeds are
+strings to preserve all 63 bits in clients. Each entry records `seed`, `generated`,
+`returned`, `recovery_saved`, and `reason`. Reasons are `returned`, `size_limit`,
+`encoding_failed`, or `not_generated`. A saved original can be recovered using
+the existing operator CLI and private recovery mount. The `images` array keeps
+its existing inline base64 shape. Explicit transparent requests retain PNG or
+WebP with alpha when fitting, including partial responses when needed.
+
+The final SDK adapter is pinned to Runpod 1.12.0. `QWEN_REPACK_ON_413=true` enables
+one smaller same-job payload after a definitive HTTP 413, using verified originals
+in `QWEN_RECOVERY_DIR`. The default is disabled pending verification against the
+deployed callback. The adapter saves the smaller payload before sending it and
+uses that same payload across replay. Connection failures use bounded retries of
+the same bytes. Ordinary fitting needs no new deployment setting.
+
+## CPU result recovery regressions
+
+Run the worker's normal unittest discovery to exercise compression, late
+cancellation, concurrent replay, SDK delivery errors, and CLI restart recovery.
+The transport suite also fits four real noisy image encodings and checks the
+serialized response budget, every returned seed, and image decoding after one
+pipeline call. The delivery tests use a simulated receiver and the installed SDK.
+The CLI restart test launches separate processes against a loopback HTTP fixture.
+
+```sh
+uv run --no-project --with 'Pillow==12.3.0' --with 'runpod==1.12.0' \
+  --with 'huggingface-hub==1.32.0' --with 'numpy==2.2.6' \
+  python -m unittest discover -s tests
+```
+
+Compression follow-up work includes adaptive sizing from image byte pressure,
+strict dominance checks when pruning candidates, and continuing the search after
+a final size-accounting mismatch. Recovery retention is operator-managed and has
+no client-visible expiry timestamp. The original encoder attempt is outside the
+fitter's per-seed attempt counter. The optional 413 replacement still needs live
+callback verification and additional fresh-process and corrupt-storage tests.
