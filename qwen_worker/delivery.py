@@ -1,7 +1,6 @@
-"""Version-pinned final-result delivery with optional persisted 413 recovery."""
+"""Version-pinned final-result outbox and delivery-only retry supervision."""
 import asyncio
 import hashlib
-import io
 import fcntl
 import json
 import logging
@@ -9,17 +8,30 @@ import os
 from pathlib import Path
 
 from aiohttp import ClientResponseError
-from PIL import Image
-from qwen_worker.recovery import atomic_write, open_job
-from qwen_worker.requests import GenerationRequest
+from qwen_worker.recovery import open_job
+from qwen_worker.repack import repack_candidates
 from qwen_worker.transport import fit_output
+from qwen_worker.outbox import load_delivery, save_delivery, delivery_status
 
 logger = logging.getLogger(__name__)
 
 
+class DeliveryFailure(RuntimeError):
+    def __init__(self, job_id, payload, retryable, durable=False):
+        detail = 'retained for delivery replay' if durable else 'recovery commit has not succeeded'
+        super().__init__(f'Result upload not acknowledged for job {job_id}; {detail}')
+        self.payload = payload
+        self.retryable = retryable
+        self.durable = durable
+
+
+async def retry_delay(attempt):
+    await asyncio.sleep(min(30, 2 ** min(attempt, 5)))
+
+
 def install_delivery_adapter():
     import importlib.metadata
-    from runpod.serverless.modules import rp_http, rp_job
+    from runpod.serverless.modules import rp_http, rp_job, rp_scale
     if importlib.metadata.version('runpod') != '1.12.0':
         raise RuntimeError('Result delivery adapter requires runpod==1.12.0')
     if getattr(rp_job.send_result, '_qwen_delivery', False):
@@ -38,6 +50,7 @@ def install_delivery_adapter():
             directory = Path(os.environ['QWEN_RECOVERY_DIR']) / hashlib.sha256(job['id'].encode()).hexdigest()
         # Hold the per-job filesystem lock outside the event loop for the whole delivery.
         lock = None
+        body_committed = False
         try:
             if directory:
                 directory.parent.mkdir(parents=True, exist_ok=True)
@@ -48,15 +61,13 @@ def install_delivery_adapter():
                         break
                     except BlockingIOError:
                         await asyncio.sleep(.05)
-            state = directory / 'delivery.json' if directory else None
-            if state and state.exists():
-                open_job(job)  # Validate request identity before replaying saved bytes.
-                record = json.loads(state.read_text())
-                if record.get('job_id') != job['id']:
-                    raise RuntimeError('Delivery state job mismatch')
-                body = (directory / 'delivery-body.json').read_text()
-                if hashlib.sha256(body.encode()).hexdigest() != record['sha256']:
-                    raise RuntimeError('Delivery payload checksum failed')
+            saved = await asyncio.to_thread(load_delivery, job)
+            if saved:
+                record, body, _ = saved
+            else:
+                record = await asyncio.to_thread(save_delivery, job, body)
+            body_committed = True
+            await asyncio.to_thread(delivery_status, directory, 'sending')
             headers = dict(session.headers)
             headers['X-Request-ID'] = job['id']
             from aiohttp_retry import RetryClient
@@ -73,33 +84,13 @@ def install_delivery_adapter():
             try:
                 await transmit(body)
             except ClientResponseError as error:
-                if error.status != 413 or not enabled or not directory or (state and state.exists()):
+                if error.status != 413 or not enabled or not directory or record.get('repacked'):
                     raise
                 def repack():
                     recovery = open_job(job)
-                    _, manifest = recovery
-                    identity = manifest.get('model')
-                    if identity and identity != {'id': data['output'].get('model'), 'revision': data['output'].get('revision')}:
-                        raise ValueError('Recovery model differs from delivery')
-                    request = GenerationRequest.parse(job['input'])
-                    from dataclasses import replace
-                    request = replace(request, seed=manifest['resolved_seed'])
-                    frames = []
-                    try:
-                        for image in manifest['images']:
-                            if image['file'] != str(image['seed']) + '.png':
-                                raise ValueError('Unexpected recovery filename')
-                            pixels = (directory / image['file']).read_bytes()
-                            if hashlib.sha256(pixels).hexdigest() != image['sha256']:
-                                raise ValueError('Recovery image checksum failed')
-                            with Image.open(io.BytesIO(pixels)) as decoded:
-                                frames.append((decoded.copy(), image['seed']))
-                        if not frames:
-                            raise ValueError('No saved originals available for repacking')
-                        envelope = json.loads(body)
-                        output = envelope['output']
-                        from qwen_worker.images import encode_image
-                        output['images'] = [encode_image(image, request.output_format, request.quality, seed) for image, seed in frames]
+                    envelope = json.loads(body)
+                    output = envelope['output']
+                    with repack_candidates(job, recovery, output) as (request, frames):
                         output_budget = min(5_000_000, int(len(body.encode()) * .75))
                         outer = len(json.dumps({**envelope, 'output': {}}, ensure_ascii=False).encode()) - 2
                         fit_output(output, frames, request, output_budget-outer)
@@ -107,12 +98,8 @@ def install_delivery_adapter():
                         if len(smaller.encode()) > output_budget:
                             raise ValueError('Replacement exceeds wire budget')
                         # The state is the atomic commit point for the immutable payload.
-                        atomic_write(directory / 'delivery-body.json', smaller.encode())
-                        atomic_write(state, json.dumps({'job_id': job['id'], 'sha256': hashlib.sha256(smaller.encode()).hexdigest(), 'wire_bytes': len(smaller.encode()), 'status': 'ready'}).encode())
+                        save_delivery(job, smaller, repacked=True)
                         return smaller
-                    finally:
-                        for image, _ in frames:
-                            image.close()
                 packing = asyncio.create_task(asyncio.to_thread(repack))
                 try:
                     body = await asyncio.shield(packing)
@@ -129,24 +116,53 @@ def install_delivery_adapter():
                         packing.exception()
                     raise
                 await transmit(body)
-            if state and state.exists():
-                record = json.loads(state.read_text())
-                record['status'] = 'acknowledged'
-                atomic_write(state, json.dumps(record).encode())
+            await asyncio.to_thread(delivery_status, directory, 'acknowledged')
         except asyncio.CancelledError:
-            raise
-        except Exception as error:
             if directory and (directory / 'delivery.json').exists():
                 try:
-                    record = json.loads((directory / 'delivery.json').read_text())
-                    record['status'] = 'rejected' if isinstance(error, ClientResponseError) else 'uncertain'
-                    record['http_status'] = error.status if isinstance(error, ClientResponseError) else None
-                    atomic_write(directory / 'delivery.json', json.dumps(record).encode())
+                    delivery_status(directory, 'uncertain')
+                except (OSError, ValueError):
+                    logger.exception('[JOB %s] Could not retain cancelled upload state', job['id'])
+            raise
+        except Exception as error:
+            from aiohttp import ClientConnectionError, ServerTimeoutError
+            retryable = isinstance(error, (ClientConnectionError, ServerTimeoutError, asyncio.TimeoutError, OSError)) or (
+                isinstance(error, ClientResponseError) and (error.status in (408, 429) or error.status >= 500))
+            if directory and (directory / 'delivery.json').exists():
+                try:
+                    await asyncio.to_thread(
+                        delivery_status, directory, 'uncertain' if retryable else 'rejected',
+                        error.status if isinstance(error, ClientResponseError) else None)
                 except (OSError, ValueError):
                     logger.exception('[JOB %s] Could not record delivery failure', job['id'])
             logger.exception('[JOB %s] Result delivery failed; check original job and recovery volume', job['id'])
+            raise DeliveryFailure(job['id'], data, retryable, body_committed) from error
         finally:
             if lock:
                 lock.close()
     send._qwen_delivery = True
     rp_job.send_result = send
+    if not getattr(rp_scale.handle_job, '_qwen_delivery_supervisor', False):
+        sdk_handle = rp_scale.handle_job
+
+        async def supervise(session, config, job):
+            try:
+                return await sdk_handle(session, config, job)
+            except DeliveryFailure as failure:
+                payload = failure.payload
+                if not failure.retryable:
+                    raise
+            attempt = 0
+            while True:
+                await retry_delay(attempt)
+                attempt += 1
+                try:
+                    # Retry only the final upload. Never call the model handler again.
+                    return await rp_job.send_result(session, payload, job)
+                except DeliveryFailure as failure:
+                    if not failure.retryable:
+                        raise
+                    payload = failure.payload
+
+        supervise._qwen_delivery_supervisor = True
+        rp_scale.handle_job = supervise

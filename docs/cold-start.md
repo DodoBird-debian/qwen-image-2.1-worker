@@ -1,5 +1,15 @@
 # Cold-start investigation
 
+Documentation refreshed **2026-12-05**. This is a historical investigation of
+supplied logs, not a fresh measurement of today's endpoint. The later
+2026-12-03 endpoint/UI verification and 2026-12-04 local validity audit did not
+measure GPU cold-start performance. [Current verification](VERIFICATION.md).
+
+Current serving validates delivery storage before model loading, then discovers
+the complete cached model without downloading weights. Startup logging separates
+those stages. A writable probe cannot prove a mount survives replacement, and
+a successful image build cannot prove a serving worker is ready.
+
 RunPod `delayTime` includes waiting for a worker and cold startup. It is not the
 same measurement as Python initialization. [RunPod's optimization guide](https://docs.runpod.io/serverless/development/optimization)
 describes the distinction.
@@ -21,7 +31,7 @@ these lines do not separate cache restoration, layer extraction, storage
 contention, or other host-side work. Do not label it a model download or a Python
 restart without additional evidence.
 
-The deployed tag identifies `99c28f5`. That image predates the newer worker
+The tag in that supplied log identifies `99c28f5`. That image predates the newer worker
 commits. Compared with the earlier implementation baseline `54ce8e2`, that
 revision keeps the same base image declaration and dependency pins. It adds
 about 600 KiB of docs and small diagnostic scripts plus a build-only benchmark
@@ -44,7 +54,7 @@ layer-size comparison and GPU compatibility test before changing its base.
   component loading **1.04 s**, and service initialization **3.41 s**.
 - Those worker logs do not contain the image-loading interval identified above.
   Their short initialization duration does not explain the image-cache delay.
-- GitHub main remained `99c28f5` when checked, matching the supplied deployed tag.
+- GitHub main was `99c28f5` at the historical check, matching the supplied deployed tag.
   The later cache-only/response-fitting worker changes were local at that time.
 - The current Dockerfile installs dependencies and performs import checks during
   the image build, not at worker startup. Added documentation is approximately
@@ -79,5 +89,13 @@ not evidence that startup has become faster.
 
 See [endpoint settings](https://docs.runpod.io/serverless/endpoints/endpoint-configurations)
 and [worker lifecycle](https://docs.runpod.io/serverless/workers/overview) for
-FlashBoot, scheduling constraints, and billing behavior. An earlier management API check in this session returned HTTP 403; current
-endpoint settings have not been verified for this investigation. No paid benchmark jobs were submitted.
+FlashBoot, scheduling constraints, and billing behavior. The management API check
+in the original investigation returned HTTP 403; it is historical, not the current
+account-access status. Later recorded endpoint configuration is summarized in the
+[verification guide](VERIFICATION.md). No paid cold-start benchmark is established.
+
+The recommendations above are diagnostic options, not permission to change
+endpoint settings. The recorded live-testing scope permits GPU selection and
+log inspection only. Preserve idle/worker/FlashBoot/environment/volume settings;
+any cold-start conclusion must distinguish host allocation/image loading from
+Python, recovery-store, import, model-load and placement timings.

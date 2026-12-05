@@ -104,7 +104,7 @@ def handler(job, *, stop_event: threading.Event | None = None):
 
     try:
         check_stop(stop_event)
-        with job_lock(job):
+        with job_lock(job, stop_event=stop_event):
             check_stop(stop_event)
             service = get_service()
             result = service.handle(job, stop_event=stop_event)
@@ -194,6 +194,8 @@ if __name__ == "__main__":
         (args.output_dir / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         print(json.dumps(result, indent=2))
     else:
+        from qwen_worker.outbox import prepare_delivery_storage
+        prepare_delivery_storage()
         # Pre-warm service before registering with RunPod serverless queue
         get_service()
         configure_delivery_retry()

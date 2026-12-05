@@ -5,6 +5,22 @@ Researched **2026-10-17**. This document describes the original open-weight
 are distinguished below. Numbers describe the identified revisions, not an
 unversioned model family.
 
+## Current runtime note — documentation refreshed 2026-12-05
+
+The model/tensor specification and research pins below remain a historical
+Base-checkpoint reference. The current shared Base/Turbo runtime pins Diffusers
+`da1d3829cf08d4f329b526d89e17cc035c049d8d`, detects a complete cached checkpoint,
+and defaults to `model` offload. It requires durable delivery storage and replays
+committed output before new GPU work. [Current worker](README.md),
+[model selection](docs/turbo.md), [verification](docs/VERIFICATION.md).
+
+The 223-test CPU validity suite does not measure CUDA peaks or update the tensor
+specification. Hub defaults still target 80-GB hardware; the separate Base/Turbo
+endpoint records from 2026-12-03 select nominal 48-GiB `AMPERE_48`. Treat deployment
+profiles, model parameters, analytical memory floors and measured device memory
+as separate evidence. The numerical tables and original source observations below
+are preserved rather than relabeled as new measurements.
+
 ## 1. Evidence, versions, and scope
 
 The numerical specification is based on official checkpoint JSON configurations,
@@ -779,9 +795,10 @@ are not included in the 16.22B count above, and are not loaded by this worker.
 ## 13. Memory placement and this worker's specific limits
 
 This repository loads one BF16 pipeline, serializes inference, and is configured
-for an NVIDIA CUDA GPU with BF16 support. The current listing targets an 80 GB
-Ampere GPU; that is a deployment target, not proof that every allowed request
-fits or that this research measured its performance. [S12, S15]
+for an NVIDIA CUDA GPU with BF16 support. The checked-in Hub listing targets an 80 GB
+Ampere GPU; the separate endpoint profiles recorded on 2026-12-03 use nominal
+48-GiB pools. Neither configuration proves that every allowed request fits or
+that this research measured its performance. [S12, S15]
 
 | Offload mode | Worker behavior | Important memory implication |
 |---|---|---|

@@ -31,19 +31,21 @@ def image_json_bytes(image):
 @dataclass
 class Candidate:
     metadata: dict
-    path: Path
+    path: Path | None
     size: int
     quality: int
     alpha_lost: bool
     changed: bool
 
 
-def seed_outcomes(request, generated, returned, saved=(), failures=()):
+def seed_outcomes(request, generated, returned, saved=(), failures=(), unavailable=()):
     outcomes = []
     for index in range(request.num_images):
         seed = (request.seed + index) % (MAX_SEED + 1)
         if seed in returned:
             reason = 'returned'
+        elif seed in unavailable:
+            reason = 'recovery_unavailable'
         elif seed in failures:
             reason = 'encoding_failed'
         elif seed in generated:
@@ -66,6 +68,7 @@ def fit_output(result, originals, request, budget, *, final=True, generation_fai
     prior_warnings = prior_delivery.get('warnings', [])
     saved = {int(row['seed']) for row in prior_delivery.get('seeds', []) if row.get('recovery_saved')}
     failures = {int(row['seed']) for row in prior_delivery.get('seeds', []) if row.get('reason') == 'encoding_failed'}
+    unavailable = {int(row['seed']) for row in prior_delivery.get('seeds', []) if row.get('reason') == 'recovery_unavailable'}
     generated.update(int(row['seed']) for row in prior_delivery.get('seeds', []) if row.get('generated'))
 
     def compose(images, selected):
@@ -80,14 +83,36 @@ def fit_output(result, originals, request, budget, *, final=True, generation_fai
         if any(c.changed and c.quality < request.quality for c in selected):
             warnings.append('Encoding quality was reduced to fit the response size limit.')
         count = len(images)
-        if generation_failed:
+        if unavailable:
+            warnings.append(f'Returned {count} of {request.num_images} requested images from verified saved originals. Unavailable originals were not regenerated.')
+        elif generation_failed:
             warnings.append(f'Returned {count} of {request.num_images} requested images after a generation pass failed. No inference was retried.')
         elif (final and count < request.num_images) or count < len(originals):
             warnings.append(f'Returned {count} of {request.num_images} requested images to fit the response size limit. Missing images were not retried.')
-        payload['delivery'] = dict(requested_images=request.num_images, returned_images=count,
+        payload['delivery'] = dict(prior_delivery, requested_images=request.num_images, returned_images=count,
                                    partial=count < request.num_images, warnings=list(dict.fromkeys(warnings)),
-                                   seeds=seed_outcomes(request, generated, {c.metadata['seed'] for c in selected}, saved, failures))
+                                   seeds=seed_outcomes(request, generated, {c.metadata['seed'] for c in selected}, saved, failures, unavailable))
         return payload
+
+    def candidate(entry, path, quality, changed):
+        metadata = {k: v for k, v in entry.items() if k != 'image_base64'}
+        source = by_seed[entry['seed']]
+        alpha_lost = entry['mime_type'] == 'image/jpeg' and 'A' in source.getbands() and source.getchannel('A').getextrema()[0] < 255
+        return Candidate(metadata, path, image_json_bytes(entry), quality, alpha_lost, changed)
+
+    if stop_event is not None and stop_event.is_set():
+        from qwen_worker.service import GenerationStopped
+        raise GenerationStopped()
+    # Existing encodings need no scratch files when the complete delivery
+    # envelope fits. Include all warnings and per-seed metadata in this check.
+    rows = [existing[seed] for seed in by_seed if seed in existing]
+    if rows and len(rows) == len(by_seed):
+        selected = compose(rows, [candidate(entry, None, request.quality, False) for entry in rows])
+        size = json_bytes(selected)
+        if size <= budget:
+            result.clear()
+            result.update(selected)
+            return size
 
     with tempfile.TemporaryDirectory(prefix='qwen-encoding-') as directory:
         pool = {seed: [] for seed in by_seed}
@@ -100,17 +125,14 @@ def fit_output(result, originals, request, budget, *, final=True, generation_fai
             if image_json_bytes(entry) > budget:
                 return
             data = base64.b64decode(entry['image_base64'])
-            metadata = {k: v for k, v in entry.items() if k != 'image_base64'}
             serial += 1
             path = Path(directory) / str(serial)
             path.write_bytes(data)
-            source = by_seed[seed]
-            alpha_lost = entry['mime_type'] == 'image/jpeg' and 'A' in source.getbands() and source.getchannel('A').getextrema()[0] < 255
-            candidate = Candidate(metadata, path, image_json_bytes(entry), quality, alpha_lost, changed)
-            if any(c.metadata == metadata and c.quality == quality and c.alpha_lost == alpha_lost and c.path.read_bytes() == data for c in pool[seed]):
+            added = candidate(entry, path, quality, changed)
+            if any(c.metadata == added.metadata and c.quality == quality and c.alpha_lost == added.alpha_lost and c.path.read_bytes() == data for c in pool[seed]):
                 path.unlink()
                 return
-            pool[seed].append(candidate)
+            pool[seed].append(added)
             if len(pool[seed]) > 12:
                 # Keep requested encoding, smallest fallback, and largest useful resolutions.
                 keep = sorted(pool[seed], key=lambda c: (c.changed, c.alpha_lost, -c.metadata['width']*c.metadata['height'], -c.quality))[:11]

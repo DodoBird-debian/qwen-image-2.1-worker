@@ -1,9 +1,10 @@
-"""Optional recovery on a private, shared filesystem mounted into workers."""
+"""Saved originals and replay metadata on a private shared filesystem."""
 import argparse
 import fcntl
 import hashlib
 import io
 import json
+import logging
 import math
 import os
 import re
@@ -12,10 +13,20 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from PIL import Image
+from qwen_worker.requests import InputError, MAX_SEED
+
+logger = logging.getLogger(__name__)
+
+
+class RecoveryError(InputError):
+    """Stored output needs operator repair, not new inference or GPU replacement."""
 
 
 @contextmanager
-def job_lock(job):
+def job_lock(job, *, stop_event=None):
+    from qwen_worker.service import check_stop
+    check_stop(stop_event)
     root = os.environ.get("QWEN_RECOVERY_DIR")
     if not root or not isinstance(job, dict) or not isinstance(job.get("id"), str):
         yield
@@ -24,11 +35,24 @@ def job_lock(job):
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     key = hashlib.sha256(job["id"].encode()).hexdigest()
     with (directory / (key + ".lock")).open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        acquired = False
         try:
+            if stop_event is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                acquired = True
+            else:
+                while not acquired:
+                    check_stop(stop_event)
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                    except BlockingIOError:
+                        stop_event.wait(0.05)
+                check_stop(stop_event)
             yield
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def open_job(job):
@@ -43,12 +67,63 @@ def open_job(job):
     manifest_path = directory / "manifest.json"
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text())
-        if manifest["request_sha256"] != fingerprint:
-            raise ValueError("Recovery job ID was reused for a different input")
+        if manifest.get("request_sha256") != fingerprint or manifest.get('job_id') != job['id']:
+            raise RecoveryError("Recovery job ID was reused for a different input")
     else:
         manifest = {"job_id": job["id"], "request_sha256": fingerprint, "images": []}
         atomic_write(manifest_path, json.dumps(manifest).encode())
-    return directory, manifest
+    entries = manifest.get('images')
+    if (not isinstance(entries, list) or len(entries) > 4 or
+            any(not isinstance(entry, dict) or type(entry.get('seed')) is not int or
+                not 0 <= entry['seed'] <= MAX_SEED for entry in entries) or
+            len({entry['seed'] for entry in entries}) != len(entries) or
+            ('resolved_seed' in manifest and (type(manifest['resolved_seed']) is not int or
+                                             not 0 <= manifest['resolved_seed'] <= MAX_SEED))):
+        raise RecoveryError('Recovery manifest identity is invalid. Inference was not retried.')
+    return directory, _adopt_image_journals(directory, manifest, job)
+
+
+def _adopt_image_journals(directory, manifest, job):
+    """Recover a committed image whose later aggregate-manifest write failed."""
+    if 'resolved_seed' not in manifest or 'model' not in manifest:
+        return manifest
+    known = {entry['seed'] for entry in manifest['images']}
+    journals = [path for path in directory.glob('*.image.json')
+                if path.name.split('.')[0] not in {str(seed) for seed in known}]
+    if not journals:
+        return manifest
+    from qwen_worker.requests import GenerationRequest, MAX_SEED
+    request = GenerationRequest.parse(job.get('input', {}))
+    seeds = {(manifest['resolved_seed'] + i) % (MAX_SEED + 1) for i in range(request.num_images)}
+    adopted = []
+    for path in journals:
+        try:
+            journal = json.loads(path.read_text())
+            entry = journal['image']
+            seed = entry['seed']
+            if (type(seed) is not int or seed not in seeds or path.name != f'{seed}.image.json' or
+                    journal['request_sha256'] != manifest['request_sha256'] or journal['model'] != manifest['model'] or
+                    entry['file'] != f'{seed}.png' or entry['mime_type'] != 'image/png' or
+                    (entry['width'], entry['height']) != (request.width, request.height)):
+                raise ValueError('Image journal identity mismatch')
+            pixels = directory / entry['file']
+            if pixels.stat().st_size > request.width * request.height * 5 + 65536:
+                raise ValueError('Recovery PNG exceeds its pixel budget')
+            content = pixels.read_bytes()
+            if hashlib.sha256(content).hexdigest() != entry['sha256']:
+                raise ValueError('Image journal checksum failed')
+            with Image.open(io.BytesIO(content)) as image:
+                if image.format != 'PNG' or image.size != (request.width, request.height):
+                    raise ValueError('Image journal dimensions differ')
+                image.load()
+            adopted.append(entry)
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning('Ignoring invalid recovery image journal %s', path.name)
+    if not adopted:
+        return manifest
+    committed = {**manifest, 'images': [*manifest['images'], *adopted]}
+    atomic_write(directory / 'manifest.json', json.dumps(committed).encode())
+    return committed
 
 
 def atomic_write(path, data):
@@ -78,22 +153,17 @@ def save_image(recovery, image, seed):
     data = output.getvalue()
     name = f"{seed}.png"
     atomic_write(directory / name, data)
-    manifest["images"] = [item for item in manifest["images"] if item["seed"] != seed]
-    manifest["images"].append({"seed": seed, "file": name, "width": image.width,
+    entry = {"seed": seed, "file": name, "width": image.width,
                                "height": image.height, "mime_type": "image/png",
-                               "sha256": hashlib.sha256(data).hexdigest()})
-    atomic_write(directory / "manifest.json", json.dumps(manifest).encode())
-
-
-def save_result(recovery, result):
-    if recovery is not None:
-        atomic_write(recovery[0] / "result.json", json.dumps(result).encode())
-
-
-def load_result(recovery):
-    if recovery is None or not (recovery[0] / "result.json").exists():
-        return None
-    return json.loads((recovery[0] / "result.json").read_text())
+                               "sha256": hashlib.sha256(data).hexdigest()}
+    atomic_write(directory / f'{seed}.image.json', json.dumps({
+        'request_sha256': manifest['request_sha256'], 'model': manifest.get('model'), 'image': entry,
+    }).encode())
+    next_manifest = {**manifest, 'images': [item for item in manifest['images'] if item['seed'] != seed] + [entry]}
+    atomic_write(directory / "manifest.json", json.dumps(next_manifest).encode())
+    # Publish only after the manifest's rename and directory fsync both succeed.
+    manifest.clear()
+    manifest.update(next_manifest)
 
 
 def prune(root, older_than_seconds, *, apply=False):
@@ -121,6 +191,27 @@ def prune(root, older_than_seconds, *, apply=False):
                     shutil.rmtree(directory)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
+    if apply:
+        for lock_path in root.iterdir():
+            if not re.fullmatch(r"[0-9a-f]{64}\.lock", lock_path.name) or lock_path.is_symlink() or not lock_path.is_file():
+                continue
+            if (root / lock_path.name[:-5]).exists():
+                continue
+            try:
+                if now - lock_path.stat().st_mtime < older_than_seconds:
+                    continue
+                with lock_path.open("a+") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    try:
+                        if not (root / lock_path.name[:-5]).exists():
+                            lock_path.unlink(missing_ok=True)
+                    finally:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+            except OSError:
+                continue
     return selected
 
 

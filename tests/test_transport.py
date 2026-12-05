@@ -222,7 +222,7 @@ class TransportTests(unittest.TestCase):
             metadata = save_images({"output": {"images": [encoded, invalid, {**encoded, "seed": 44}]}},
                                    destination)
             self.assertEqual([item["seed"] for item in metadata["images"]], [42, 44])
-            self.assertEqual(metadata["client_warnings"], ["Image 2: invalid image data."])
+            self.assertEqual(metadata["client_warnings"], ["Image 2: invalid base64 data. Received data preserved in received.json."])
             self.assertTrue((destination / "image-2.png").is_file())
             self.assertFalse((destination / "image-1.png").exists())
             self.assertEqual(json.loads((destination / "result.json").read_text()), metadata)
@@ -235,7 +235,7 @@ class TransportTests(unittest.TestCase):
             with self.subTest(cutoff=cutoff), tempfile.TemporaryDirectory() as tmp:
                 dest = Path(tmp)
                 response = save_images({"output": {"images": [broken, frame]}}, dest)
-                self.assertEqual(response["client_warnings"], ["Image 1: invalid image data."])
+                self.assertEqual(response["client_warnings"], ["Image 1: local image validation failed. Received data preserved in received.json."])
                 self.assertEqual([i["path"] for i in response["images"]], [str(dest / "image-1.png")])
                 self.assertFalse((dest / "image-0.png").exists())
                 with self.assertRaisesRegex(RuntimeError, "no usable generated images"):

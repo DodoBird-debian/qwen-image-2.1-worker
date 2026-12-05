@@ -4,7 +4,29 @@ The `main` branch and one container image support both Qwen-Image-2.1 models.
 The former `trubo` branch contains only the earlier Turbo changes and is merged
 into main; a separate branch is no longer needed. Both endpoints can keep their
 existing keys and cached Model selections. Set both GitHub build sources to main.
-No WebUI change is required.
+The request schema is shared. The current WebUI additionally keeps model-specific
+endpoints, native Turbo step controls and dated GPU profiles; deploy its current
+source when those behaviors are required.
+
+## Verification and delivery status
+
+Documentation refreshed **2026-12-05**. The latest completed local suite passes
+223 CPU tests, including shared Base/Turbo startup and recovery paths. These fixes
+remain local until published as a worker image. No new live GPU result or worker
+image rollout is established by this update. [Verification](VERIFICATION.md).
+
+Both serving variants require private writable recovery storage before model
+loading/queue registration. Completed delivery is replayed before reference/GPU
+work and uses immutable committed bytes after upload uncertainty. The optional
+413 replacement is independently enabled and needs deployed-callback verification;
+model selection does not enable it. The Hub GPU test explicitly uses disposable
+`/tmp/qwen-hub-test-recovery`; that path is not production durability.
+
+The checked-in Hub defaults select 80-GB hardware. The separate endpoint records
+on 2026-12-03 selected one nominal 48-GiB `AMPERE_48` GPU and maximum one worker
+for both models. Pool/configuration evidence is dated and does not identify an
+allocated SKU or measured usable memory. Match the UI's selected endpoint and
+saved override to the actual worker before interpreting a capacity estimate.
 
 ## Production selection
 

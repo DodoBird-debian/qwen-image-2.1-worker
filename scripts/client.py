@@ -20,6 +20,7 @@ from PIL import Image
 
 API_ROOT = "https://api.runpod.ai/v2"
 MAX_RUN_REQUEST_BYTES = 10_000_000
+MAX_RECEIVED_BYTES = 10_064_000
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED", "TIMED_OUT"}
 JOB_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -117,6 +118,88 @@ def poll_job(endpoint: str, key: str, job_id: str, deadline: float, result=None)
     return result
 
 
+def journal_received(result: dict, destination: Path, endpoint_id=None, job_id=None):
+    """Commit bounded output-only bytes before consulting the local decoder."""
+    output = result.get('output', result)
+    clean = {key: output[key] for key in ('model', 'revision', 'inference_seconds')
+             if isinstance(output.get(key), (str, int, float, bool))}
+    parameters = output.get('parameters')
+    if isinstance(parameters, dict):
+        clean['parameters'] = {key: parameters[key] for key in (
+            'num_inference_steps', 'true_cfg_scale', 'output_resolution', 'use_kv_cache')
+            if isinstance(parameters.get(key), (str, int, float, bool))}
+    delivery = output.get('delivery')
+    if isinstance(delivery, dict):
+        clean['delivery'] = {key: delivery[key] for key in ('requested_images', 'returned_images', 'partial')
+                             if isinstance(delivery.get(key), (int, bool))}
+        clean['delivery']['warnings'] = [text for text in delivery.get('warnings', [])
+                                         if isinstance(text, str)][:32] if isinstance(delivery.get('warnings'), list) else []
+        if isinstance(delivery.get('seeds'), list):
+            clean['delivery']['seeds'] = [{key: row[key] for key in (
+                'seed', 'generated', 'returned', 'recovery_saved', 'reason')
+                if isinstance(row.get(key), (str, int, bool))}
+                for row in delivery['seeds'][:4] if isinstance(row, dict)]
+    images = output['images']
+    if not 1 <= len(images) <= 4:
+        raise RuntimeError('The response has an invalid image count; the accepted-job receipt was retained.')
+    clean['images'] = [{key: row[key] for key in ('seed', 'mime_type', 'width', 'height', 'image_base64')
+                        if key in row} if isinstance(row, dict) else {} for row in images]
+    captured = {'id': job_id or result.get('id'), 'client_endpoint': endpoint_id or result.get('client_endpoint'),
+                'status': 'COMPLETED', 'output': clean}
+    content = json.dumps(captured, sort_keys=True, separators=(',', ':')).encode()
+    if len(content) > MAX_RECEIVED_BYTES:
+        raise RuntimeError('The returned response exceeds the bounded local journal limit; the receipt was retained.')
+    digest = hashlib.sha256(content).hexdigest()
+    body = destination / f'received-{digest}.json'
+    atomic_write(body, content)
+    atomic_json(destination / 'received.json', {'client_received_version': 1, 'file': body.name,
+        'sha256': digest, 'id': captured['id'], 'endpoint': captured['client_endpoint']})
+    return captured, body
+
+
+def read_received(path: Path):
+    if path.stat().st_size > MAX_RECEIVED_BYTES:
+        raise RuntimeError('Saved response exceeds the local journal limit')
+    value = json.loads(path.read_bytes())
+    if isinstance(value, dict) and value.get('client_received_version') == 1:
+        name = value.get('file', '')
+        if not isinstance(name, str) or not re.fullmatch(r'received-[0-9a-f]{64}\.json', name):
+            raise RuntimeError('Unexpected saved response filename')
+        body = path.parent / name
+        if body.stat().st_size > MAX_RECEIVED_BYTES:
+            raise RuntimeError('Saved response exceeds the local journal limit')
+        content = body.read_bytes()
+        if hashlib.sha256(content).hexdigest() != value.get('sha256') or name != f"received-{value.get('sha256')}.json":
+            raise RuntimeError('Saved response checksum failed; retained local data was not overwritten')
+        result = json.loads(content)
+        if not isinstance(result, dict) or result.get('id') != value.get('id') or result.get('client_endpoint') != value.get('endpoint'):
+            raise RuntimeError('Saved response identity differs from its journal')
+        return result
+    if re.fullmatch(r'received-[0-9a-f]{64}\.json', path.name):
+        if hashlib.sha256(path.read_bytes()).hexdigest() != path.stem.removeprefix('received-'):
+            raise RuntimeError('Saved response checksum failed')
+    return value
+
+
+def local_received(destination: Path, endpoint_id: str, job_id: str):
+    manifest = destination / 'received.json'
+    if manifest.exists():
+        result = read_received(manifest)
+    else:
+        bodies = [path for path in destination.glob('received-*.json')
+                  if re.fullmatch(r'received-[0-9a-f]{64}\.json', path.name)]
+        if not bodies:
+            return None
+        if len(bodies) != 1:
+            raise RuntimeError('Multiple captured responses need inspection. Use --decode RECEIVED_FILE; no remote request was sent.')
+        result = read_received(bodies[0])
+    if (not isinstance(result, dict) or result.get('id') != job_id or result.get('client_endpoint') != endpoint_id or
+            result.get('status') != 'COMPLETED' or not isinstance(result.get('output'), dict) or
+            not isinstance(result['output'].get('images'), list) or not result['output']['images']):
+        raise RuntimeError('Captured response belongs to another job/endpoint or has invalid data; no remote request was sent.')
+    return result
+
+
 def collect_job(args, key: str, payload: dict | None) -> dict | None:
     endpoint_id = args.endpoint_id
     endpoint = f"{API_ROOT}/{endpoint_id}"
@@ -138,9 +221,11 @@ def collect_job(args, key: str, payload: dict | None) -> dict | None:
             if known and known != args.resume:
                 raise RuntimeError(f"Use --resume {known} to recover the job already recorded in {path}")
             job_id = args.resume
+            result = local_received(args.output_dir / job_id, endpoint_id, job_id)
             # Confirm a manually supplied ID before replacing an uncertain receipt.
             if known is None:
-                result = get_status(endpoint, key, job_id, deadline)
+                if result is None:
+                    result = get_status(endpoint, key, job_id, deadline)
                 atomic_json(path, {"endpoint": endpoint_id, "id": job_id})
         else:
             if pending:
@@ -171,12 +256,12 @@ def collect_job(args, key: str, payload: dict | None) -> dict | None:
         if result["status"] != "COMPLETED":
             path.unlink(missing_ok=True)
             raise RuntimeError(f"Job {job_id}: {result.get('status')}: {result.get('error', '')}")
-        metadata = save_images(result, args.output_dir / job_id)
+        metadata = save_images(result, args.output_dir / job_id, endpoint_id=endpoint_id, job_id=job_id)
         path.unlink(missing_ok=True)
         return metadata
 
 
-def save_images(result: dict, destination: Path) -> dict:
+def save_images(result: dict, destination: Path, *, endpoint_id=None, job_id=None) -> dict:
     if "error" in result:
         raise RuntimeError(str(result["error"]))
     output = result.get("output", result)
@@ -185,18 +270,32 @@ def save_images(result: dict, destination: Path) -> dict:
     if not isinstance(output, dict) or not isinstance(output.get("images"), list) or not output["images"]:
         raise RuntimeError("The response contains no generated images")
     destination.mkdir(parents=True, exist_ok=True)
+    captured, received_path = journal_received(result, destination, endpoint_id, job_id)
+    output = captured['output']
     metadata = {key: value for key, value in output.items() if key != "images"}
+    metadata['received_response'] = str(received_path)
+    metadata['unvalidated_images'] = []
     metadata["images"] = []
     warnings = []
     extensions = {"image/png": "png", "image/jpeg": "jpeg", "image/webp": "webp"}
     for index, image in enumerate(output["images"]):
+        def unvalidated(reason):
+            metadata['unvalidated_images'].append({
+                **{key: image[key] for key in ('seed', 'mime_type', 'width', 'height') if key in image},
+                'index': index, 'state': reason, 'received_response': str(received_path)})
         mime = image.get("mime_type") if isinstance(image, dict) else None
         extension = extensions.get(mime) if isinstance(mime, str) else None
         if extension is None:
-            warnings.append(f"Image {index + 1}: unexpected MIME type.")
+            warnings.append(f"Image {index + 1}: unexpected MIME type. Received data preserved in received.json.")
+            unvalidated('unexpected_mime')
             continue
         try:
             image_bytes = base64.b64decode(image["image_base64"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            warnings.append(f"Image {index + 1}: invalid base64 data. Received data preserved in received.json.")
+            unvalidated('invalid_base64')
+            continue
+        try:
             with Image.open(io.BytesIO(image_bytes)) as decoded:
                 if Image.MIME.get(decoded.format) != mime:
                     raise ValueError("Image format differs from the response")
@@ -204,7 +303,8 @@ def save_images(result: dict, destination: Path) -> dict:
             with Image.open(io.BytesIO(image_bytes)) as decoded:
                 decoded.load()
         except (KeyError, TypeError, ValueError, OSError, SyntaxError, Image.DecompressionBombError):
-            warnings.append(f"Image {index + 1}: invalid image data.")
+            warnings.append(f"Image {index + 1}: local image validation failed. Received data preserved in received.json.")
+            unvalidated('decode_failed')
             continue
         path = destination / f"image-{index}.{extension}"
         atomic_write(path, image_bytes)
@@ -214,23 +314,67 @@ def save_images(result: dict, destination: Path) -> dict:
                 "path": str(path),
             }
         )
-    if not metadata["images"]:
-        raise RuntimeError("The response contains no usable generated images. " + " ".join(warnings))
     if warnings:
         metadata["client_warnings"] = warnings
     atomic_json(destination / "result.json", metadata)
+    if not metadata['images']:
+        raise RuntimeError('The response contains no usable generated images. ' + ' '.join(warnings) +
+                           f' Retry locally with --decode {received_path}.')
     return metadata
 
 
 def recover_worker(root: Path, job_id: str, destination: Path) -> dict:
     """Read original frames as an operator of the mounted recovery volume."""
+    key = hashlib.sha256(job_id.encode()).hexdigest()
+    # A shared lock protects the complete snapshot from writers and retention.
+    # O_RDONLY permits exporting through a read-only mount when the lock exists.
+    lock_path = root / (key + '.lock')
+    try:
+        descriptor = os.open(lock_path, os.O_RDONLY)
+    except FileNotFoundError:
+        descriptor = os.open(lock_path, os.O_RDONLY | os.O_CREAT, 0o600)
+    with os.fdopen(descriptor, 'r') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        try:
+            return _recover_worker_locked(root, job_id, destination)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _recover_worker_locked(root: Path, job_id: str, destination: Path) -> dict:
     directory = root / hashlib.sha256(job_id.encode()).hexdigest()
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("job_id") != job_id or not isinstance(manifest.get("images"), list):
         raise RuntimeError(f"Unexpected worker recovery manifest for {job_id}")
+    entries = list(manifest["images"])
+    known = {entry["seed"] for entry in entries if isinstance(entry, dict) and type(entry.get("seed")) is int}
+    for journal_path in sorted(directory.glob("*.image.json")):
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8"))
+            entry = journal["image"]
+            seed = entry["seed"]
+            if (type(seed) is not int or not 0 <= seed < 2 ** 63 or seed in known or
+                    journal_path.name != f"{seed}.image.json" or
+                    journal.get("request_sha256") != manifest.get("request_sha256") or
+                    ("model" in manifest and journal.get("model") != manifest["model"]) or
+                    entry.get("file") != f"{seed}.png" or entry.get("mime_type") != "image/png" or
+                    not isinstance(entry.get("sha256"), str) or
+                    type(entry.get("width")) is not int or type(entry.get("height")) is not int):
+                continue
+            pixels = (directory / entry["file"]).read_bytes()
+            if hashlib.sha256(pixels).hexdigest() != entry["sha256"]:
+                continue
+            with Image.open(io.BytesIO(pixels)) as decoded:
+                if decoded.format != "PNG" or decoded.size != (entry["width"], entry["height"]):
+                    continue
+                decoded.load()
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        entries.append(entry)
+        known.add(seed)
     destination.mkdir(parents=True, exist_ok=True)
     metadata = {"job_id": job_id, "images": []}
-    for entry in manifest["images"]:
+    for entry in entries:
         seed = entry["seed"]
         if type(seed) is not int or not 0 <= seed < 2 ** 63 or entry.get("file") != f"{seed}.png":
             raise RuntimeError(f"Unexpected worker recovery filename for {job_id}")
@@ -275,7 +419,7 @@ def main():
     parser.add_argument("--recovery-dir", type=Path, help="Private mounted directory configured as QWEN_RECOVERY_DIR")
     args = parser.parse_args()
     if args.decode:
-        result = json.loads(args.decode.read_text(encoding="utf-8-sig"))
+        result = read_received(args.decode)
         print(json.dumps(save_images(result, args.output_dir), indent=2))
         return
     if args.recover_worker:
@@ -293,7 +437,9 @@ def main():
     if args.discard_uncertain:
         collect_job(args, key, None)
         return
-    if not key:
+    local_resume = args.resume and ((args.output_dir / args.resume / 'received.json').exists() or
+                                   any((args.output_dir / args.resume).glob('received-*.json')))
+    if not key and not local_resume:
         parser.error("Set RUNPOD_API_KEY in the environment")
     if args.resume:
         print(json.dumps(collect_job(args, key, None), indent=2))

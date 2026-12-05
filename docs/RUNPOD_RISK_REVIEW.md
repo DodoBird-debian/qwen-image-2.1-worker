@@ -1,10 +1,45 @@
-# API-frozen code, cost and failure review
+# Worker cost, failure and historical frozen-API review
 
 The findings and original observations below describe the pre-fix worker.
 The [frozen fixes and verification](#frozen-fixes-and-verification) record
 what shipped in `99c28f5`. The [worker README](../README.md) documents current
 delivery and cache provisioning. The VRAM table also includes the frozen
 output-aware route.
+
+## Current status — documentation refreshed 2026-12-05
+
+The completed 2026-12-04 validity audit passes **223 worker CPU tests**. Current
+source keeps the legacy request schema but extends delivery with fitting, partial
+results and explicit per-seed outcomes. The local fixes have not been published
+as a worker image by that audit. [Current verification](VERIFICATION.md).
+
+The final-envelope outbox is committed before upload and replayed before GPU
+preparation, even for a partial result in a new process. Delivery supervision
+retries the upload without reentering the handler. Original journals survive an
+interrupted aggregate manifest commit; derived-cache corruption and individual
+original damage do not discard healthy CPU recovery. CLI journals preserve
+received bytes before local decoding. Optional 413 repacking uses both verified
+originals and retained inline pixels, without making false durability claims.
+
+Serverless startup requires writable recovery storage before model loading or
+queue registration; the operator must provide a filesystem that survives worker
+replacement. GPU worker refresh is reserved for runtime/model failures rather
+than a healthy runtime's recovery-data error. All committed upload states are
+immutable; uncertain receiver acceptance cannot authorize replacement inference.
+[Recovery operation](../README.md#recovery-storage).
+
+The corrected cycle-021 offload-loss hypothesis remains rejected: supported
+pre-latent placement fails before completed frames exist. Cycles 027 and 033 also
+remain rejected in the paired UI audit. Thirty-six original cycle outcomes
+replay fully; UI 005/019/023/034 retain dirty-source provenance limits. The shared
+workspace's `cycles/VALIDITY.md` records these limits and five repaired test oracles.
+
+The sections below preserve the original October review, its frozen baseline,
+measurements and optimization proposals. Their dated counts and old output-aware
+routing are historical evidence, not current deployment defaults or an assertion
+that every proposal remains unimplemented. Current routing uses VRAM admission
+and later fitting; fresh-process, corrupted-storage and receiver-ambiguity tests
+now exist. Actual GPU quality/peaks, deployed 413 behavior and billing remain open.
 
 ## Frozen fixes and verification
 
@@ -244,15 +279,15 @@ service routing of all 48 rows and protection of impossible forced rows. No
 production bug was fixed by this review, and passing these tests does not mean
 the failure findings are resolved.
 
-The current computer has a **GTX 1660 Ti with 6,144 MiB**, without the worker's
+The original October verification computer had a **GTX 1660 Ti with 6,144 MiB**, without the worker's
 required native BF16 support or capacity; PyTorch/Transformers are not installed.
 It cannot run this matrix's full BF16 pipeline. Earlier documents' references
 to an 8 GiB Linux cgroup describe a previous research environment, not this
 verification. **Zero of the 48 full GPU peaks is measured here.** No RunPod jobs
 were submitted and no RunPod inference credit was spent by this review.
 
-The current Docker image needs the packaging correction above before using its
-bundled benchmark. On a properly prepared CUDA host, first run one selected case
+The reviewed pre-fix image needed the packaging correction above; current
+source packages the fixture/spec and validates benchmark listing during build. On a properly prepared CUDA host, first run one selected case
 using the procedure in [VRAM_MEASUREMENT.md](VRAM_MEASUREMENT.md). The benchmark
 deliberately bypasses the memory guard and raises the inline cap to isolate GPU
 work. It skips cases whose lower bounds exceed device capacity unless explicitly

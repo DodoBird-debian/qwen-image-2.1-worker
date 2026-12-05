@@ -73,7 +73,7 @@ class ModelSelectionTests(unittest.TestCase):
                         index.pop("sample_sigmas")
                         (path / "model_index.json").write_text(json.dumps(index))
                 start = Mock()
-                with patch.dict(os.environ, {}, clear=True), \
+                with patch.dict(os.environ, {'QWEN_RECOVERY_DIR': str(Path(temp) / 'recovery')}, clear=True), \
                         patch.object(runtime, "_cache_roots", return_value=[cache]), \
                         patch.object(runtime, "download_model") as download, \
                         patch.object(runtime, "load_service") as load, \
@@ -148,7 +148,7 @@ class ModelSelectionTests(unittest.TestCase):
                     events.append("queue")
                     for _ in range(2):
                         asyncio.run(config["handler"]({"id": "test", "input": {"prompt": "cube"}}))
-                with patch.dict(os.environ, {}, clear=True), \
+                with patch.dict(os.environ, {'QWEN_RECOVERY_DIR': str(Path(temp) / 'recovery')}, clear=True), \
                         patch.object(runtime, "_cache_roots", return_value=[cache]), \
                         patch.object(runtime, "load_service", side_effect=load) as loader, \
                         patch.object(runtime, "download_model") as download, \
@@ -242,7 +242,7 @@ class ModelSelectionTests(unittest.TestCase):
     def test_bad_test_checkpoint_fails_before_gpu_load_and_queue_registration(self):
         path = make_snapshot(self.root / "invalid-turbo", turbo=False)
         start = Mock()
-        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true"}, clear=True), \
+        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true", 'QWEN_RECOVERY_DIR': str(self.root / 'recovery')}, clear=True), \
                 patch.object(runtime, "download_model", return_value=str(path)), \
                 patch.object(runtime, "load_service") as load, \
                 patch.dict(sys.modules, {"runpod": SimpleNamespace(serverless=SimpleNamespace(start=start))}), \

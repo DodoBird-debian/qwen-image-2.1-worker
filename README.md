@@ -6,6 +6,22 @@ One queue-based Runpod Serverless image for **Qwen/Qwen-Image-2.1** and
 startup, loads one BF16 pipeline before accepting jobs and reuses it for text-to-image generation, image
 editing with up to ten references, and transparent image generation.
 
+## Current verification and delivery contract
+
+Documentation refreshed **2026-12-05**. The completed local validity audit passed
+**223 CPU tests**, including outbox failure/restart replay, lock cancellation,
+corrupt-storage isolation, inline fallback and CLI capture. The tests exercise
+actual Pillow/SDK paths with controlled pixels and HTTP failures; they do not
+establish live GPU quality, performance or provider acceptance.
+[Verification scope and commands](docs/VERIFICATION.md).
+
+The current request schema remains compatible with the frozen baseline. Delivery
+can change quality, dimensions or returned count, with exact per-seed outcomes;
+explicit transparent requests retain alpha-capable encodings. Consumers must read
+each returned seed/MIME/dimensions and `delivery`, rather than assume the requested
+batch arrived unchanged. The local worker fixes have not been published as a new
+image by the completed audit.
+
 ## Send a request
 
 `RUNPOD_API_KEY` is needed by the client. The worker receives its queue credentials
@@ -123,9 +139,10 @@ JPEG composites alpha on white. The worker caps serialized inline output at
 Runpod's envelope. The final check also enforces a hard ceiling of 10,000,000 bytes.
 When a result is too large, the worker optimizes the encoding, lowers JPEG/WebP
 quality if necessary, then proportionally resizes down to a minimum 256-pixel
-short side (never enlarging smaller outputs). If it still does not fit, it switches
-to JPEG and tries progressively lower quality, down to 1. JPEG flattens transparency
-on white. If the full batch still cannot fit, the worker returns the largest fitting
+short side (never enlarging smaller outputs). Non-transparent requests can also
+use JPEG at progressively lower quality, down to 1; JPEG composites any source
+alpha on white. Explicit `transparent: true` requests stay in PNG/WebP and can
+return fewer images instead of flattening alpha. If the full batch still cannot fit, the worker returns the largest fitting
 subset, preserving the selected images' seeds and order. It checks all subsets
 and keeps each original encoding where the total budget allows. One response
 can contain different dimensions or file formats. In sequential mode, a
@@ -163,10 +180,12 @@ effect.
 | `CPU_OFFLOAD` | `model` (default), `text_encoder`, `none`, or `sequential`; select from measured phase peaks on the target GPU |
 | `VAE_TILING` | `true`; reduces decoding memory at large resolutions |
 | `MEMORY_GUARD` | `true` (default); conservative phase estimates reject oversize jobs; does not guarantee freedom from OOM |
+| `QWEN_RECOVERY_DIR` | Writable private shared recovery directory; serving startup requires it or a recognized `/runpod-volume` mount |
+| `QWEN_REPACK_ON_413` | `false`; opt into one committed smaller replacement after a definitive HTTP 413; requires deployed-callback verification |
 
 ## Hardware and verification status
 
-The Runpod listing targets one 80 GB Ampere GPU. This repository does not contain
+The checked-in Hub listing targets one 80 GB Ampere GPU; its Hub test selects an A100-SXM4-80GB. The two endpoint configurations recorded on 2026-12-03 instead selected one nominal 48-GiB `AMPERE_48` GPU and maximum one worker each. Listing defaults and endpoint selections are separate settings. This repository does not contain
 reproducible evidence for the earlier GPU performance and stability claims, so
 those claims have been removed. The current implementation has CPU regression
 coverage; image quality, throughput and memory peaks need validation on the
@@ -305,8 +324,13 @@ digest to reproduce the exact tested environment.
 
 ## Recovery storage
 
-Set `QWEN_RECOVERY_DIR` to an access-restricted shared filesystem mounted at the
-same location on every worker of one endpoint. The worker stores full-resolution
+Serverless startup requires an access-restricted persistent shared filesystem.
+Set `QWEN_RECOVERY_DIR` to its writable directory, mounted at the same location
+on every worker of one endpoint. If `/runpod-volume` is recognized as a mounted
+filesystem, the default is `/runpod-volume/qwen-recovery`. Without either, startup
+fails before model loading and queue registration. Startup verifies atomic writes
+and fsync; operators must provision storage that survives worker replacement.
+The worker stores full-resolution
 PNG files, request fingerprints, resolved seeds, and completed results there.
 The filesystem must support atomic rename and cross-worker POSIX advisory locks.
 These files contain generated images and job identifiers. Restrict access to
@@ -314,10 +338,16 @@ authorized operators and use encrypted storage where appropriate.
 
 Each job directory is named by the SHA-256 hash of its Runpod job ID. Its
 `manifest.json` lists the original images and their checksums. Replaying a job
-reuses its completed output or continues from the recorded seeds. The storage
+reuses its committed delivery envelope before any inference, or continues from
+recorded seeds when delivery has not yet been committed. Per-image journals allow
+validated originals to be adopted after an interrupted aggregate manifest commit.
+The storage
 does not expire files automatically. To apply a 72-hour retention policy, first
 preview the eligible inactive jobs and then run the same command with `--apply`.
 The command skips jobs whose locks are held and keeps lock files for safe reuse.
+Operator original exports hold that same lock in shared mode through their final
+export manifest. Pruning and writers cannot replace their snapshot mid-export;
+other read-only exports can proceed concurrently.
 
 ```sh
 python -m qwen_worker.recovery --root /mnt/qwen-recovery --older-than-hours 72
@@ -339,19 +369,64 @@ The second command reads original PNGs from a private mount and verifies their
 checksums. It works independently of Runpod status retention and uses the
 operator's filesystem permissions.
 
+The CLI commits each received image response before local decoding in
+`OUTPUT_DIR/JOB_ID/received-SHA256.json`; `received.json` records its checksum and
+job/endpoint identity. These bounded, output-only journals omit credentials and
+request/reference echoes. An unsupported local codec does not discard its bytes:
+`result.json` lists `unvalidated_images` separately from verified exports.
+A mixed batch can finish collection once every returned image is captured; an
+all-undecodable batch keeps its accepted-job receipt and reports the local error.
+`--resume JOB_ID` checks the capture before making any status request, including
+when the provider has expired the job. A captured response can be retried without
+an API key, or decoded independently:
+
+```sh
+python scripts/client.py --decode outputs/JOB_ID/received.json --output-dir recovered
+```
+
+Keep the journal and received body files together. A checksum/identity failure
+stops recovery without replacing the capture or querying/submitting remotely.
+If a crash leaves one committed body before its journal pointer, resume verifies
+and adopts it. Multiple body candidates require explicit `--decode` selection.
+
+Every image-bearing final envelope is committed before upload in a
+content-addressed `delivery-<sha256>.json` file. `delivery.json` records its checksum,
+request identity and `ready`, `sending`, `acknowledged`, `uncertain` or `rejected`
+state. Transient exhaustion is handled by the pinned SDK's delivery supervisor,
+which retries only the same upload with backoff while retaining the job. It does
+not run inference again. Cancellation retains the committed bytes; definitive
+HTTP rejection is surfaced explicitly and requires operator handling. A later
+execution of that job ID replays its saved body, including after process restart.
+Retry waits can consume worker idle time until acknowledgement or cancellation.
+
+An operator can also decode the protected final envelope itself when original
+PNG recovery is unavailable. Use the body filename named in `delivery.json`:
+
+```sh
+python scripts/client.py --decode /mnt/qwen-recovery/JOB_HASH/delivery-BODY_SHA.json --output-dir recovered
+```
+
+The Hub test configuration uses `/tmp/qwen-hub-test-recovery` for disposable test
+fixtures. Production needs the persistent mount described above. Local `--local`
+execution can still write directly to its chosen output directory.
+
 ## Compression delivery metadata
 
 Each successful result includes `delivery.seeds`, in request order. Seeds are
 strings to preserve all 63 bits in clients. Each entry records `seed`, `generated`,
 `returned`, `recovery_saved`, and `reason`. Reasons are `returned`, `size_limit`,
-`encoding_failed`, or `not_generated`. A saved original can be recovered using
+`encoding_failed`, `not_generated`, or `recovery_unavailable`. A saved original can be recovered using
 the existing operator CLI and private recovery mount. The `images` array keeps
 its existing inline base64 shape. Explicit transparent requests retain PNG or
 WebP with alpha when fitting, including partial responses when needed.
 
 The final SDK adapter is pinned to Runpod 1.12.0. `QWEN_REPACK_ON_413=true` enables
-one smaller same-job payload after a definitive HTTP 413, using verified originals
-in `QWEN_RECOVERY_DIR`. The default is disabled pending verification against the
+one smaller same-job payload after a definitive HTTP 413, using the union of
+verified originals in `QWEN_RECOVERY_DIR` and retained inline output bytes.
+Original pixels are preferred; an unsaved or damaged original can use bounded,
+validated inline pixels for CPU fitting without more inference. Inline fallback
+does not count as a saved original. A failed replacement commit retains the
+previous immutable upload body. The default is disabled pending verification against the
 deployed callback. The adapter saves the smaller payload before sending it and
 uses that same payload across replay. Connection failures use bounded retries of
 the same bytes. Ordinary fitting needs no new deployment setting.
@@ -376,4 +451,22 @@ strict dominance checks when pruning candidates, and continuing the search after
 a final size-accounting mismatch. Recovery retention is operator-managed and has
 no client-visible expiry timestamp. The original encoder attempt is outside the
 fitter's per-seed attempt counter. The optional 413 replacement still needs live
-callback verification and additional fresh-process and corrupt-storage tests.
+callback verification. Fresh-process, committed-state, corrupt-storage, and
+receiver-acceptance regression fixtures already pass locally; see the
+[verification guide](docs/VERIFICATION.md).
+
+Saved-original replay validates each PNG independently. Missing or damaged originals
+produce per-seed `recovery_unavailable` diagnostics; verified healthy siblings can
+still return on CPU. No new inference runs while an original is unavailable, and
+an all-unusable recovery error does not request a GPU worker refresh. Repair the
+original accepted job storage before explicitly retrieving it again. Once an
+immutable delivery body has been committed, redelivery retains that same body.
+
+## Documentation
+
+- [Verification, permanent tests and live evidence limits](docs/VERIFICATION.md)
+- [Current and historical cost/failure review](docs/RUNPOD_RISK_REVIEW.md)
+- [Base/Turbo model selection](docs/turbo.md)
+- [Cold-start investigation](docs/cold-start.md)
+- [Architecture and tensor specification](QWEN_IMAGE_2_1_ARCHITECTURE.md)
+- [VRAM measurement protocol](docs/VRAM_MEASUREMENT.md) and [analytical matrix](docs/VRAM_COMPARISON.md)

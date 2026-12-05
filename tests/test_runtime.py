@@ -259,7 +259,7 @@ class SnapshotTests(unittest.TestCase):
             if name.split(".")[0] in {"torch", "diffusers", "huggingface_hub"}:
                 raise AssertionError(f"must fail before importing {name}")
             return real_import(name, *args, **kwargs)
-        with patch.dict(os.environ, {}, clear=True), patch.object(sys, "argv", ["handler.py"]), \
+        with patch.dict(os.environ, {'QWEN_RECOVERY_DIR': str(self.root / 'recovery')}, clear=True), patch.object(sys, "argv", ["handler.py"]), \
                 patch.dict(sys.modules, {"runpod": SimpleNamespace(serverless=SimpleNamespace(start=start))}), \
                 patch.object(runtime, "configure_cache", return_value=self.root), \
                 patch.object(runtime, "_cache_roots", return_value=[self.cache]), \
@@ -284,6 +284,9 @@ class SnapshotTests(unittest.TestCase):
         download.assert_not_called()
 
     def test_hub_test_downloads_exact_revision_then_loads_locally_before_queue_registration(self):
+        # The entrypoint configures these real SDK modules while only queue
+        # registration is faked. Do not rely on another test importing them first.
+        from runpod.serverless.modules import rp_http, rp_job, rp_scale
         events = []
         exact = self.model_cache / "snapshots" / MODEL_REVISION
         def snapshot_download(**kwargs):
@@ -303,7 +306,7 @@ class SnapshotTests(unittest.TestCase):
             for _ in range(2):
                 asyncio.run(config["handler"]({"id": "test", "input": {"prompt": "cube"}}))
         start = Mock(side_effect=register)
-        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true"}, clear=True), \
+        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true", 'QWEN_RECOVERY_DIR': str(self.root / 'recovery')}, clear=True), \
                 patch.object(sys, "argv", ["handler.py"]), \
                 patch.dict(sys.modules, {"runpod": SimpleNamespace(serverless=SimpleNamespace(start=start)),
                                          "huggingface_hub": SimpleNamespace(snapshot_download=download)}), \
@@ -330,7 +333,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_failed_test_provisioning_never_loads_gpu_or_registers_queue(self):
         start = Mock()
-        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true"}, clear=True), \
+        with patch.dict(os.environ, {"QWEN_HUB_TEST_PROVISION": "true", 'QWEN_RECOVERY_DIR': str(self.root / 'recovery')}, clear=True), \
                 patch.object(sys, "argv", ["handler.py"]), \
                 patch.dict(sys.modules, {"runpod": SimpleNamespace(serverless=SimpleNamespace(start=start))}), \
                 patch.object(runtime, "download_model", side_effect=ConnectionError("download failed")) as download, \
@@ -637,6 +640,50 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(len(encode_events), 1)
         self.assertEqual(encode_events[0][1], {"output_hidden_states": True, "logits_to_keep": 1, "use_cache": False})
         self.assertEqual(service.phase_budgets(), {"conditioning": 80, "denoising": 110, "decoding": 110})
+
+    def test_text_encoder_placement_failure_precedes_any_completed_image(self):
+        from PIL import Image
+        from qwen_worker.recovery import open_job
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as root, \
+                 patch.dict(os.environ, {'QWEN_RECOVERY_DIR': root}):
+                service, events = self.load_fake_service(Settings(offload='text_encoder'))
+                service.phase_budgets = service.memory_budget = None
+                service.generator_factory = int
+                pipeline = next(cell.cell_contents for cell in service.pipeline.__closure__
+                                if hasattr(cell.cell_contents, 'conditioning_context'))
+                native_call, native_to = pipeline.__call__, pipeline.text_encoder.to
+                produced = []
+
+                def placement(device):
+                    if fail and device == 'cpu':
+                        raise RuntimeError('Fixture pre-latent encoder placement failed')
+                    return native_to(device)
+
+                def produce(_pipeline, **kwargs):
+                    # Keep the fixture's prompt -> pre-latent hook -> denoising
+                    # ordering. Pixels exist only after the full call succeeds.
+                    native_call(**{key: kwargs[key] for key in (
+                        'prompt', 'callback_on_step_end', 'callback_on_step_end_tensor_inputs', 'num_inference_steps')})
+                    produced.append(Image.new('RGB', (256, 256), 'red'))
+                    return SimpleNamespace(images=produced)
+
+                job = {'id': 'placement-order', 'input': {'prompt': 'fixture', 'seed': 42,
+                       'width': 256, 'height': 256, 'num_inference_steps': 8}}
+                with patch.object(type(pipeline), '__call__', produce), \
+                     patch.object(pipeline.text_encoder, 'to', side_effect=placement):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, 'pre-latent encoder placement'):
+                            service.handle(job)
+                        self.assertEqual(produced, [])
+                        self.assertNotIn('reference_vae', events)
+                        self.assertEqual(open_job(job)[1]['images'], [])
+                    else:
+                        result = service.handle(job)
+                        self.assertEqual(len(produced), 1)
+                        self.assertEqual([image['seed'] for image in result['images']], [42])
+                        self.assertEqual(len(open_job(job)[1]['images']), 1)
+                        self.assertLess(events.index(('text_encoder', 'cpu')), events.index('reference_vae'))
 
     def test_startup_summary_separates_loading_stages_and_fingerprints_source(self):
         with self.assertLogs(runtime.logger, level="INFO") as logs:

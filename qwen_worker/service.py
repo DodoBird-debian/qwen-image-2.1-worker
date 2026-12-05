@@ -6,21 +6,28 @@ import time
 import traceback
 from dataclasses import replace
 from collections.abc import Callable
-from contextlib import nullcontext
-from PIL import Image
+from contextlib import ExitStack, contextmanager, nullcontext
 
 from qwen_worker.config import Settings
 from qwen_worker.images import decode_images, encode_image
 from qwen_worker.memory import GIB, MemoryEstimate, estimate, text_token_bound
 from qwen_worker.requests import MAX_SEED, GenerationRequest, InputError
 from qwen_worker.transport import MAX_INLINE_BYTES, fit_output, json_bytes, seed_outcomes
-from qwen_worker.recovery import open_job, load_result, save_image, save_result, atomic_write
+from qwen_worker.recovery import RecoveryError, open_job, save_image, atomic_write
+from qwen_worker.saved_images import declared_seeds, read_originals
+from qwen_worker.result_cache import load_result, save_result
+from qwen_worker.outbox import delivery_output
 import json
-import hashlib
-import io
 
 logger = logging.getLogger("qwen_worker.service")
 OUTPUT_ENVELOPE_HEADROOM = 4096
+
+
+def _commit_metadata(directory, manifest):
+    try:
+        atomic_write(directory / 'manifest.json', json.dumps(manifest).encode())
+    except OSError as error:
+        raise RecoveryError('Recovery metadata could not be committed. Inference was not retried.') from error
 
 
 class GenerationStopped(Exception):
@@ -109,6 +116,14 @@ class ImageService:
         budget = min(self.settings.max_output_bytes, MAX_INLINE_BYTES) - OUTPUT_ENVELOPE_HEADROOM
         return fit_output(result, originals, request, budget, final=final, generation_failed=generation_failed, stop_event=stop_event)
 
+    def _encode_pixels(self, encoded: list, image, seed: int, request: GenerationRequest) -> bool:
+        try:
+            encoded.append(encode_image(image, request.output_format, request.quality, seed))
+            return True
+        except Exception:
+            logger.exception("Encoding failed for seed %s; retaining original pixels for CPU fitting", seed)
+            return False
+
     def _append_images(self, encoded: list, output, seeds: list[int],
                        request: GenerationRequest, originals: list, recovery=None,
                        recovery_errors: list | None = None) -> list[int]:
@@ -126,47 +141,72 @@ class ImageService:
                 logger.exception("Recovery storage failed for seed %s", seed)
                 if recovery_errors is not None:
                     recovery_errors.append(seed)
-            try:
-                entry = encode_image(image, request.output_format, request.quality, seed)
-            except Exception:
-                logger.exception("Encoding failed for seed %s", seed)
+            if not self._encode_pixels(encoded, image, seed, request):
                 failed.append(seed)
-                continue
-            encoded.append(entry)
         logger.info("Output encoding: %d image(s), %.3fs", len(seeds), time.perf_counter() - started)
         return failed
 
     def handle(self, job: dict, *, stop_event: threading.Event | None = None) -> dict:
+        with ExitStack() as resources:
+            return self._handle(job, stop_event=stop_event, resources=resources)
+
+    def _handle(self, job: dict, *, stop_event, resources) -> dict:
         job_started = time.perf_counter()
         check_stop(stop_event)
         if not isinstance(job, dict):
             raise InputError("job must contain an input object")
         request = GenerationRequest.parse(job.get("input", {}))
-        recovery = open_job(job)
+        try:
+            recovery = open_job(job)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            if isinstance(error, RecoveryError):
+                raise
+            raise RecoveryError('Recovery metadata could not be read. Inference was not retried.') from error
         if recovery:
             directory, manifest = recovery
             model = {"id": self.settings.model_id, "revision": self.settings.model_revision}
             if "model" in manifest and manifest["model"] != model:
-                raise RuntimeError("Recovery job belongs to a different model revision")
+                raise RecoveryError("Recovery job belongs to a different model revision")
             if "model" not in manifest:
                 manifest["model"] = model
-                atomic_write(directory / "manifest.json", json.dumps(manifest).encode())
-        recovered = load_result(recovery)
-        if recovered is not None:
-            return recovered
+                _commit_metadata(directory, manifest)
+        try:
+            delivered = delivery_output(job, recovery) if recovery else None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise RecoveryError('Committed delivery could not be validated. Inference was not retried; repair the outbox.') from error
+        if delivered is not None:
+            return delivered
         if recovery:
             directory, manifest = recovery
             if "resolved_seed" in manifest:
+                if job.get('input', {}).get('seed', -1) != -1 and request.seed != manifest['resolved_seed']:
+                    raise RecoveryError('Resolved recovery seed differs from the submitted request. Inference was not retried.')
                 request = replace(request, seed=manifest["resolved_seed"])
             else:
                 manifest["resolved_seed"] = request.seed
-                atomic_write(directory / "manifest.json", json.dumps(manifest).encode())
+                _commit_metadata(directory, manifest)
+        completed = declared_seeds(recovery, request)
+        cache = load_result(recovery, request,
+            {'id': self.settings.model_id, 'revision': self.settings.model_revision},
+            min(self.settings.max_output_bytes, MAX_INLINE_BYTES) - OUTPUT_ENVELOPE_HEADROOM,
+            stop_event=stop_event)
+        if cache.output is not None:
+            return cache.output
+        seeds = [(request.seed + index) % (MAX_SEED + 1) for index in range(request.num_images)]
+        originals, unavailable = read_originals(recovery, request, resources, stop_event=stop_event)
+        if unavailable and not originals:
+            raise RecoveryError('No usable saved originals are available. Unavailable seeds: ' +
+                ', '.join(map(str, unavailable)) + '. Inference was not retried; repair the recovery files.')
+        missing = [seed for seed in seeds if seed not in completed]
+        needs_inference = bool(missing) and not cache.invalid and not unavailable
+        if cache.invalid and not completed:
+            raise InputError('The result cache is damaged and no saved originals are available. Inference was not retried.')
         actual_steps = self.sampling_steps or request.steps
         if actual_steps != request.steps:
             logger.info("Native checkpoint schedule: requested %d steps, actual %d; request passed unchanged",
                         request.steps, actual_steps)
         decoded_at = time.perf_counter()
-        references = decode_images(request.images)
+        references = decode_images(request.images) if needs_inference else []
         logger.info("Job %s: %dx%d, outputs=%d, steps=%d, CFG=%s, refs=%d, decode=%.3fs",
                     job.get("id", "unspecified_job"), request.width, request.height,
                     request.num_images, actual_steps, request.true_cfg_scale,
@@ -187,6 +227,12 @@ class ImageService:
                            "output_resolution": request.output_resolution, "use_kv_cache": request.use_kv_cache},
             "images": [],
         }
+        if unavailable:
+            result['delivery'] = dict(warnings=[
+                'Saved originals are unavailable for seeds: ' + ', '.join(map(str, unavailable)) +
+                '. Repair or recover the original files; no inference was retried.'],
+                recovery_errors=[dict(seed=str(seed), reason=reason) for seed, reason in unavailable.items()],
+                seeds=seed_outcomes(request, completed, set(), completed - unavailable.keys(), unavailable=unavailable))
         started = time.perf_counter()
         job_id = job.get("id", "unspecified_job")
         route = "not started"
@@ -198,47 +244,52 @@ class ImageService:
         generation_failed = False
         failed_seeds = []
         refresh_worker = False
-        originals = []
         encoded = []
         recovery_errors = []
-        if recovery:
-            for entry in recovery[1]["images"]:
-                content = (recovery[0] / entry["file"]).read_bytes()
-                if hashlib.sha256(content).hexdigest() != entry["sha256"]:
-                    raise RuntimeError("Stored recovery image failed its checksum")
-                with Image.open(io.BytesIO(content)) as stored:
-                    image = stored.copy()
-                originals.append((image, entry["seed"]))
-                encoded.append(encode_image(image, request.output_format, request.quality, entry["seed"]))
-        with self._lock:
+        for image, seed in originals:
+            if not self._encode_pixels(encoded, image, seed, request):
+                failed_seeds.append(seed)
+        @contextmanager
+        def _inference_lock():
+            while not self._lock.acquire(timeout=0.05):
+                check_stop(stop_event)
+            try:
+                check_stop(stop_event)
+                yield
+            finally:
+                self._lock.release()
+
+        with _inference_lock() if needs_inference else nullcontext():
             lock_wait = time.perf_counter() - started
             logger.info("[JOB %s] Inference lock acquired after %.3fs", job_id, lock_wait)
             try:
                 check_stop(stop_event)
                 # A broken deployment limit must fail before any GPU work.
                 self._check_output_size({**result, "inference_seconds": 0.0})
-                if self.preflight is not None:
+                if needs_inference and self.preflight is not None:
                     self.preflight(request, references)
                 # Observe available memory only after the previous job has
                 # relinquished the shared mutable pipeline.
-                _, can_parallel = self.check_memory(request, references)
+                can_parallel = False
+                if needs_inference:
+                    _, can_parallel = self.check_memory(replace(request, num_images=len(missing)), references)
                 # Encoded response size is handled after inference by _fit_output;
                 # only the phase memory budgets determine the generation route.
-                route = "parallel" if can_parallel else "sequential"
+                route = ("parallel" if can_parallel else "sequential") if needs_inference else "recovery"
                 logger.info("[JOB %s] GENERATION START: route=%s, outputs=%d, steps=%d, offload=%s",
                             job_id, route, request.num_images, actual_steps, self.settings.offload)
-                context = self.job_context() if self.job_context is not None else nullcontext()
+                context = self.job_context() if needs_inference and self.job_context is not None else nullcontext()
                 with context as stats:
-                    seeds = [(request.seed + index) % (MAX_SEED + 1) for index in range(request.num_images)]
-                    completed = {seed for _, seed in originals}
-                    missing = [seed for seed in seeds if seed not in completed]
-                    groups = [missing] if can_parallel and missing else [[seed] for seed in missing]
-                    if not groups and encoded:
+                    groups = ([missing] if can_parallel else [[seed] for seed in missing]) if needs_inference else []
+                    if not groups and originals:
                         candidate = {**result, "images": encoded.copy(), "inference_seconds": 0.0}
                         response_bytes = self._fit_output(candidate, originals, request, stop_event=stop_event)
                         result = candidate
+                        failed_seeds = [seed for seed in failed_seeds
+                                        if seed not in {image['seed'] for image in result['images']}]
+                        generation_failed = bool(failed_seeds)
                         try:
-                            save_result(recovery, result)
+                            save_result(recovery, result, enabled=cache.writable and not unavailable)
                         except Exception:
                             logger.exception("Recovery storage failed for the fitted result")
                             recovery_errors.append("result")
@@ -268,8 +319,9 @@ class ImageService:
                                         job_id, index, len(groups), len(group), call_seconds)
                             encoding_at = time.perf_counter()
                             try:
-                                failed_seeds = self._append_images(encoded, output, group, request, originals,
-                                                                   recovery, recovery_errors)
+                                failed_seeds = list(dict.fromkeys([*failed_seeds,
+                                    *(self._append_images(encoded, output, group, request, originals,
+                                                         recovery, recovery_errors) or [])]))
                                 if failed_seeds and not originals:
                                     raise InputError(f"Could not encode output seeds {failed_seeds}")
                                 # Fit each pass from original encodings. A previously shrunken
@@ -282,12 +334,6 @@ class ImageService:
                                 result = candidate
                                 failed_seeds = [seed for seed in (failed_seeds or [])
                                                 if seed not in {image["seed"] for image in result["images"]}]
-                                if len(originals) == request.num_images and not failed_seeds and not recovery_errors:
-                                    try:
-                                        save_result(recovery, result)
-                                    except Exception:
-                                        logger.exception("Could not save final recovery result")
-                                        recovery_errors.append("result")
                                 check_stop(stop_event)
                                 if failed_seeds:
                                     generation_failed = True
@@ -341,20 +387,21 @@ class ImageService:
                     delivery["warnings"].append("Recovery storage failed for this job. Download the inline results.")
                     response_bytes = json_bytes(result)
                 failed_seeds = failed_seeds or []
-                generated = {seed for _, seed in originals} | set(failed_seeds)
+                generated = {seed for _, seed in originals} | set(failed_seeds) | set(unavailable)
                 saved = {entry["seed"] for entry in recovery[1]["images"]} if recovery else set()
+                saved.difference_update(unavailable)
                 result.setdefault("delivery", {}).update(
                     requested_images=request.num_images,
                     returned_images=len(result["images"]),
                     partial=len(result["images"]) < request.num_images,
                     seeds=seed_outcomes(request, generated,
-                        {image["seed"] for image in result["images"]}, saved, failed_seeds))
+                        {image["seed"] for image in result["images"]}, saved, failed_seeds, unavailable))
                 # Repack after final warnings and per-seed recovery metadata.
                 response_bytes = self._fit_output(result, originals, request,
                     generation_failed=generation_failed, stop_event=stop_event)
-                if recovery and len(generated) == request.num_images and not recovery_errors:
+                if recovery and len(generated) == request.num_images and not recovery_errors and not unavailable:
                     try:
-                        save_result(recovery, result)
+                        save_result(recovery, result, enabled=cache.writable)
                     except OSError:
                         logger.exception("Could not save final recovery result")
                 check_stop(stop_event)
@@ -365,7 +412,7 @@ class ImageService:
                 traceback.clear_frames(error.__traceback__)
                 raise
             finally:
-                if self.release_memory is not None:
+                if needs_inference and self.release_memory is not None:
                     try:
                         self.release_memory()
                     except Exception:

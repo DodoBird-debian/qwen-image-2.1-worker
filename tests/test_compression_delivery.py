@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, patch
 from aiohttp import ClientResponseError
 from PIL import Image
 from runpod.serverless.modules import rp_job
-from qwen_worker.delivery import install_delivery_adapter
+from qwen_worker.delivery import DeliveryFailure, install_delivery_adapter
 from qwen_worker.config import Settings
 from qwen_worker.service import ImageService
 from qwen_worker.images import encode_image
@@ -85,14 +85,22 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         service=ImageService(pipeline,int,Settings())
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ,{'QWEN_RECOVERY_DIR':directory,'QWEN_REPACK_ON_413':str(enabled).lower()}), patch.object(handler,'get_service',return_value=service), patch.object(rp_job,'send_result',rp_job.send_result):
             install_delivery_adapter()
-            await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
+            if reject_all or not enabled:
+                with self.assertRaises(DeliveryFailure):
+                    await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
+            else:
+                await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
             if not enabled:
                 self.assertEqual(len(bodies),1)
                 self.assertEqual(len(calls),1)
                 return
             self.assertEqual(len(bodies),2)
             self.assertLess(len(bodies[1].encode()),len(bodies[0].encode()))
-            await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
+            if reject_all:
+                with self.assertRaises(DeliveryFailure):
+                    await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
+            else:
+                await rp_job.handle_job(session,{'handler':handler.serverless_handler},job)
             self.assertEqual(bodies[1],bodies[2])
             self.assertEqual(len(calls),1)
             output=json.loads(bodies[1])['output']

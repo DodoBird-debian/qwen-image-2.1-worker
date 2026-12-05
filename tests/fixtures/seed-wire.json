@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "description": "Generated from the real UI planners; Python must receive these exact integer tokens.",
+  "cases": [
+    {
+      "name": "series-1",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":8,\"seed\":9223372036854775806,\"num_images\":4,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":1,\"output_resolution\":1024,\"use_kv_cache\":true}}",
+      "expectedSeeds": [
+        "9223372036854775806",
+        "9223372036854775807",
+        "0",
+        "1"
+      ]
+    },
+    {
+      "name": "series-2",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":8,\"seed\":2,\"num_images\":2,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":1,\"output_resolution\":1024,\"use_kv_cache\":true}}",
+      "expectedSeeds": [
+        "2",
+        "3"
+      ]
+    },
+    {
+      "name": "grid-1",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":20,\"seed\":9223372036854775807,\"num_images\":1,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":1,\"output_resolution\":1024,\"use_kv_cache\":true}}",
+      "expectedSeeds": [
+        "9223372036854775807"
+      ]
+    },
+    {
+      "name": "grid-2",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":40,\"seed\":9223372036854775807,\"num_images\":1,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":1,\"output_resolution\":1024,\"use_kv_cache\":true}}",
+      "expectedSeeds": [
+        "9223372036854775807"
+      ]
+    },
+    {
+      "name": "grid-3",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":20,\"seed\":9223372036854775807,\"num_images\":1,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":2,\"output_resolution\":1024,\"use_kv_cache\":true,\"negative_prompt\":\"\"}}",
+      "expectedSeeds": [
+        "9223372036854775807"
+      ]
+    },
+    {
+      "name": "grid-4",
+      "body": "{\"input\":{\"prompt\":\"Exact identity fixture\",\"width\":256,\"height\":256,\"num_inference_steps\":40,\"seed\":9223372036854775807,\"num_images\":1,\"images\":[],\"transparent\":false,\"output_format\":\"png\",\"quality\":95,\"true_cfg_scale\":2,\"output_resolution\":1024,\"use_kv_cache\":true,\"negative_prompt\":\"\"}}",
+      "expectedSeeds": [
+        "9223372036854775807"
+      ]
+    }
+  ]
+}

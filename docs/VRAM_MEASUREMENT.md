@@ -4,6 +4,21 @@ Researched 2026-10-17. The complete numerical comparison is in
 [VRAM_COMPARISON.md](VRAM_COMPARISON.md), with integer-byte data in
 [cases.csv](vram/cases.csv) and [cases.json](vram/cases.json).
 
+## Current verification boundary — 2026-12-05 documentation refresh
+
+The matrix is a preserved Base/BF16/40-step/`text_encoder` analytical workload.
+Its 80-GiB route projection is an explicit fixture, not either live endpoint's
+recorded nominal 48-GiB pool or a Turbo benchmark. All 48 GPU peaks remain
+unmeasured. The later 223-test CPU validity run establishes recovery/control-flow
+regressions, not replacement values for this matrix. [Current verification](VERIFICATION.md).
+
+Serving now requires private writable recovery storage and checks immutable
+delivery before new GPU work. Run benchmarks with their own job IDs and isolated
+output/recovery directories; a committed job's delivery cannot be reused to
+measure new inference. The benchmark-specific relaxed transport policy is not
+a production capacity or delivery guarantee. Local fixture listing remains
+CPU-only; the CUDA commands below are a separate, potentially paid campaign.
+
 ## Workload definition
 
 The user selected **four outputs per job** and **reference processing resolution
@@ -161,10 +176,10 @@ allocation lifetimes but cannot see every non-PyTorch CUDA allocation. [5]
 ## Executable measurement method
 
 Use the worker's actual CUDA container/dependencies on a dedicated NVIDIA GPU
-with sufficient host RAM, disk, and checkpoint storage. The current verification
-computer has a 6 GiB GTX 1660 Ti, which lacks the required native BF16 support and
-capacity; it cannot measure this full pipeline. Earlier research used a Linux
-environment without a GPU. The scripts do not fabricate GPU measurements here.
+with sufficient host RAM, disk, and checkpoint storage. The historical verification
+computer had a 6 GiB GTX 1660 Ti without the required native BF16 support or
+capacity. That environment did not measure this pipeline; neither did the later
+CPU/browser validity audit. The scripts do not fabricate GPU measurements here.
 The Dockerfile now packages the required fixture/spec files and checks case
 listing during build. See the [frozen fixes and verification](RUNPOD_RISK_REVIEW.md#frozen-fixes-and-verification).
 

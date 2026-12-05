@@ -47,6 +47,10 @@
     "gpuCount": 1,
     "env": [
       {
+        "key": "QWEN_RECOVERY_DIR",
+        "value": "/tmp/qwen-hub-test-recovery"
+      },
+      {
         "key": "QWEN_HUB_TEST_PROVISION",
         "value": "true"
       },

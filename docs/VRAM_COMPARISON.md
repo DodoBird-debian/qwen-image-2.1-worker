@@ -7,6 +7,16 @@ Analytical generation leaves GPU measurements missing. Use `--results-dir` to jo
 Exact tensor payloads, lower bounds, and worker heuristic projections are
 separate columns. See [the measurement protocol](VRAM_MEASUREMENT.md).
 
+## Interpretation update — 2026-12-05
+
+This generated numerical baseline is unchanged. Its 80-GiB routing columns and
+Base/40-step/`text_encoder` fixture are analytical; they do not describe the
+recorded Base/Turbo 48-GiB endpoint profiles or measured CUDA peaks. GPU
+measurements remain absent. The later CPU recovery audit does not fill them in.
+See [measurement scope](VRAM_MEASUREMENT.md#current-verification-boundary--2026-12-05-documentation-refresh)
+and [current verification](VERIFICATION.md). Regenerating this file may replace
+this editorial note; the measurement guide remains the maintained interpretation.
+
 ## Fixed workload
 
 - Four outputs per job: four batch-one calls in sequential mode, or one batch-four call in parallel mode.
