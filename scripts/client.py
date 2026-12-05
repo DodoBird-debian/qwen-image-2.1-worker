@@ -126,7 +126,7 @@ def journal_received(result: dict, destination: Path, endpoint_id=None, job_id=N
     parameters = output.get('parameters')
     if isinstance(parameters, dict):
         clean['parameters'] = {key: parameters[key] for key in (
-            'num_inference_steps', 'true_cfg_scale', 'output_resolution', 'use_kv_cache')
+            'num_inference_steps', 'true_cfg_scale', 'output_resolution', 'use_kv_cache', 'transparent')
             if isinstance(parameters.get(key), (str, int, float, bool))}
     delivery = output.get('delivery')
     if isinstance(delivery, dict):
@@ -139,10 +139,31 @@ def journal_received(result: dict, destination: Path, endpoint_id=None, job_id=N
                 'seed', 'generated', 'returned', 'recovery_saved', 'reason')
                 if isinstance(row.get(key), (str, int, bool))}
                 for row in delivery['seeds'][:4] if isinstance(row, dict)]
+        if isinstance(delivery.get('recovery_errors'), list):
+            clean['delivery']['recovery_errors'] = [{key: row[key] for key in ('seed', 'reason')
+                if isinstance(row.get(key), str)}
+                for row in delivery['recovery_errors'][:4] if isinstance(row, dict)]
+    if isinstance(output.get('timings'), dict):
+        clean['timings'] = {key: val for key, val in output['timings'].items()
+                            if key in ('lock_wait_s', 'decode_refs_s', 'preflight_s', 'inference_s', 'encoding_s', 'fit_s', 'total_s')
+                            and isinstance(val, (int, float))}
+    if isinstance(output.get('execution'), dict):
+        ex = output['execution']
+        clean['execution'] = {key: ex[key] for key in (
+            'route', 'offload', 'cache_hit', 'peak_allocated_bytes', 'peak_reserved_bytes')
+            if isinstance(ex.get(key), (str, int, float))}
+        if isinstance(ex.get('batch_plan'), list) and all(type(n) is int for n in ex['batch_plan'][:4]):
+            clean['execution']['batch_plan'] = ex['batch_plan'][:4]
+    if isinstance(output.get('request_summary'), dict):
+        rs = output['request_summary']
+        clean['request_summary'] = {key: rs[key] for key in (
+            'width', 'height', 'steps_requested', 'steps_executed', 'transparent',
+            'output_format', 'reference_count', 'delivery_policy', 'prompt_sha256', 'client_request_id')
+            if isinstance(rs.get(key), (str, int, float, bool))}
     images = output['images']
     if not 1 <= len(images) <= 4:
         raise RuntimeError('The response has an invalid image count; the accepted-job receipt was retained.')
-    clean['images'] = [{key: row[key] for key in ('seed', 'mime_type', 'width', 'height', 'image_base64')
+    clean['images'] = [{key: row[key] for key in ('seed', 'seed_str', 'mime_type', 'width', 'height', 'image_base64')
                         if key in row} if isinstance(row, dict) else {} for row in images]
     captured = {'id': job_id or result.get('id'), 'client_endpoint': endpoint_id or result.get('client_endpoint'),
                 'status': 'COMPLETED', 'output': clean}

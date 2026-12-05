@@ -39,7 +39,8 @@ def validate_rope_layout(image_mask: list[bool], shapes: list[tuple[int, int, in
         if last >= POSITIVE_POSITIONS:
             raise InputError(
                 "Prompt and reference layout exceed the model's positional limits. "
-                "Shorten the prompt or reduce reference processing resolution/count."
+                "Shorten the prompt or reduce reference processing resolution/count.",
+                code="POSITIONAL_LIMIT",
             )
 
     cursor = position = 0
@@ -47,10 +48,10 @@ def validate_rope_layout(image_mask: list[bool], shapes: list[tuple[int, int, in
         try:
             start = image_mask.index(True, cursor)
         except ValueError as exc:
-            raise InputError("Missing image tokens in prompt/reference layout") from exc
+            raise InputError("Missing image tokens in prompt/reference layout", code="POSITIONAL_LIMIT") from exc
         end = start + height * width
         if end > len(image_mask) or not all(image_mask[start:end]):
-            raise InputError("Image tokens must form the expected reference and target grids")
+            raise InputError("Image tokens must form the expected reference and target grids", code="POSITIONAL_LIMIT")
         text_len = start - cursor
         if text_len:
             check_positive(position + text_len - 1)
@@ -58,7 +59,7 @@ def validate_rope_layout(image_mask: list[bool], shapes: list[tuple[int, int, in
         check_positive(position)  # Every image token's frame coordinate.
         for side in (height, width):
             if side - side // 2 > NEGATIVE_POSITIONS:
-                raise InputError("Reference grid exceeds the model's spatial positional limits")
+                raise InputError("Reference grid exceeds the model's spatial positional limits", code="POSITIONAL_LIMIT")
             check_positive(side // 2 - 1)
         cursor = end
         position += max(height, width)

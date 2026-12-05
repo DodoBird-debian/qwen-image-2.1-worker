@@ -183,7 +183,7 @@ class TransportTests(unittest.TestCase):
             return SimpleNamespace(images=[image])
         one = json_bytes(encode_image(image, "jpeg", 1, 42, optimize=True, lossy=True))
         service = ImageService(pipeline, lambda seed: seed,
-                               Settings(max_output_bytes=one + 1500 + OUTPUT_ENVELOPE_HEADROOM),
+                               Settings(max_output_bytes=one + 2000 + OUTPUT_ENVELOPE_HEADROOM),
                                memory_budget=lambda: 4 * GIB)
         result = service.handle({"input": {"prompt": "test", "width": 256, "height": 256, "num_images": 4, "seed": 42}})
         self.assertEqual(len(calls), 2)

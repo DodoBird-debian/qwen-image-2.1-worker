@@ -34,8 +34,12 @@ def repack_candidates(job, recovery, output):
     seed = manifest['resolved_seed']
     if type(seed) is not int or not 0 <= seed <= MAX_SEED:
         raise ValueError('Invalid resolved recovery seed')
-    request = replace(request, seed=seed)
-    expected = {(seed + i) % (MAX_SEED + 1) for i in range(request.num_images)}
+    if request.seeds is None:
+        request = replace(request, seed=seed)
+    dims = manifest.get('resolved_dimensions')
+    if isinstance(dims, list) and len(dims) == 2 and all(type(x) is int for x in dims):
+        request = replace(request, width=dims[0], height=dims[1])
+    expected = set(request.resolved_seeds())
     frames, saved, originals = {}, set(), set()
     try:
         for entry in manifest['images']:

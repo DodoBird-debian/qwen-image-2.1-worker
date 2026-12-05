@@ -1,7 +1,7 @@
 {
   "tests": [
     {
-      "name": "text_to_image_smoke",
+      "name": "v1_text_to_image_jpeg",
       "input": {
         "prompt": "A red cube on a white table, studio photograph",
         "width": 512,
@@ -13,7 +13,7 @@
       "timeout": 1800000
     },
     {
-      "name": "transparent_png_smoke",
+      "name": "v1_transparent_png",
       "input": {
         "prompt": "A red glass cube",
         "width": 512,
@@ -26,7 +26,7 @@
       "timeout": 1800000
     },
     {
-      "name": "reference_edit_smoke",
+      "name": "v1_reference_edit",
       "input": {
         "prompt": "Change the red square to blue.",
         "width": 512,
@@ -38,6 +38,39 @@
           "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOklEQVR4nO3RQREAQAjDwHJC8C8FWSchfPhlBZSZUNOdS+90PR5Y8AfIRMhEyETIRMhEyETIRMhEIR/gBQFERyvVpAAAAABJRU5ErkJggg=="
         ],
         "output_resolution": 512
+      },
+      "timeout": 1800000
+    },
+    {
+      "name": "v2_explicit_seeds_webp_batch",
+      "input": {
+        "prompt": "A ceramic blue vase on a minimalist wooden shelf, soft daylight",
+        "width": 512,
+        "height": 512,
+        "num_inference_steps": 8,
+        "seeds": [42, "9223372036854775807"],
+        "output_format": "webp",
+        "quality": 90,
+        "client_request_id": "hub-test-v2-batch"
+      },
+      "timeout": 1800000
+    },
+    {
+      "name": "v2_auto_aspect_unwrapped_transparent",
+      "input": {
+        "prompt": "Keep the square centered on a transparent background and make it emerald green.",
+        "aspect_ratio": "auto",
+        "reference_resolution": 512,
+        "num_inference_steps": 8,
+        "seed": "12345",
+        "output_format": "png",
+        "transparent": true,
+        "transparent_prompt_wrap": false,
+        "delivery_policy": "strict",
+        "client_request_id": "hub-test-v2-auto",
+        "images": [
+          "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAOklEQVR4nO3RQREAQAjDwHJC8C8FWSchfPhlBZSZUNOdS+90PR5Y8AfIRMhEyETIRMhEyETIRMhEIR/gBQFERyvVpAAAAABJRU5ErkJggg=="
+        ]
       },
       "timeout": 1800000
     }

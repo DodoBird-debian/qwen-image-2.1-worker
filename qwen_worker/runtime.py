@@ -139,31 +139,31 @@ def _cached_snapshot(base: Path, settings: Settings) -> Path | None:
 
 
 def _log_model_cache(settings: Settings) -> None:
-    """List cache directories before validation, without reading weight contents."""
+    """Summarize existing cache roots and discovered snapshots without noisy ls errors."""
     cache = configure_cache()
-    paths = [Path("/runpod-volume"), Path("/runpod-volume/huggingface-cache"),
-             Path("/runpod-volume/huggingface")]
+    candidates = list(dict.fromkeys([
+        Path("/runpod-volume"),
+        Path("/runpod-volume/huggingface-cache"),
+        Path("/runpod-volume/huggingface"),
+        *_cache_roots(cache),
+    ]))
+    existing_roots = [str(p) for p in candidates if p.exists()]
+    snapshots = []
     for base in _cache_roots(cache):
-        paths.append(base)
         for model_id in SUPPORTED_MODELS:
-            model = base / f"models--{model_id.replace('/', '--')}"
-            paths.extend((model, model / "snapshots"))
+            snap_dir = base / f"models--{model_id.replace('/', '--')}" / "snapshots"
+            if snap_dir.is_dir():
+                try:
+                    revs = sorted(d.name for d in snap_dir.iterdir() if d.is_dir())
+                except OSError:
+                    revs = []
+                if revs:
+                    snapshots.append(f"{model_id}@[{', '.join(revs)}] ({snap_dir})")
     if settings.model_path:
-        paths.append(Path(settings.model_path))
-    paths = list(dict.fromkeys(paths))
-    logger.info("[CACHE LS] Supported models=%s HF_HOME=%s", ", ".join(SUPPORTED_MODELS), cache)
-    logger.info("[CACHE LS] ls -la -- %s", " ".join(str(path) for path in paths))
-    try:
-        result = subprocess.run(
-            ["ls", "-la", "--", *(str(path) for path in paths)],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=3, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("[CACHE LS] Directory listing unavailable: %s", exc)
-        return
-    output = (result.stderr + result.stdout).strip()
-    logger.info("[CACHE LS] exit=%s:\n%s%s", result.returncode, output[:20000],
-                "\n[CACHE LS] Output truncated at 20000 characters" if len(output) > 20000 else "")
+        snapshots.append(f"MODEL_PATH={settings.model_path} (exists={Path(settings.model_path).exists()})")
+    logger.info("[CACHE] HF_HOME=%s | supported=%s", cache, ", ".join(SUPPORTED_MODELS))
+    logger.info("[CACHE] Existing roots: %s", ", ".join(existing_roots) if existing_roots else "none")
+    logger.info("[CACHE] Discovered snapshots: %s", "; ".join(snapshots) if snapshots else "none")
 
 
 class ModelCacheError(RuntimeError):
@@ -557,12 +557,12 @@ def load_service(settings: Settings) -> ImageService:
     logger.info("<<< Step 1/3: Required cached snapshot already validated: %s (offline)", source)
 
     device_seconds = time.perf_counter() - t_device
-    logger.info(">>> Step 2/3: Loading Diffusers QwenImage21Pipeline (torch_dtype=bfloat16)...")
+    logger.info(">>> Step 2/3: Loading Diffusers QwenImage21Pipeline (dtype=bfloat16)...")
     t_pipe = time.perf_counter()
     pipeline_class = make_pipeline_class(QwenImage21Pipeline)
     pipe = pipeline_class.from_pretrained(
         source,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         use_safetensors=True,
         local_files_only=True,
     )
@@ -634,23 +634,37 @@ def load_service(settings: Settings) -> ImageService:
     def infer(*, stop_event=None, **kwargs):
         check_stop(stop_event)
         started = time.perf_counter()
+        first_step_at = None
+        last_step_at = None
+        decode_started_at = None
         last_logged = started
-        total_steps = sampling_steps or kwargs.get("num_inference_steps", DEFAULT_STEPS)
+        sigmas = kwargs.get("sigmas")
+        total_steps = len(sigmas) if sigmas else (sampling_steps or kwargs.get("num_inference_steps", DEFAULT_STEPS))
+        log_every = 1 if total_steps <= 12 else 4
 
         def log_step(_pipe, step, _timestep, callback_kwargs):
-            nonlocal last_logged
+            nonlocal first_step_at, last_step_at, decode_started_at, last_logged
             check_stop(stop_event)
             now = time.perf_counter()
             done = step + 1
-            if done == 1 or done == total_steps or now - last_logged >= 5:
-                elapsed = now - started
-                logger.info("[DENOISING] step %d/%d (%.0f%%), pipeline elapsed=%.2fs, estimated remaining=%.2fs",
-                            done, total_steps, 100 * done / total_steps,
-                            elapsed, elapsed / done * max(0, total_steps - done))
+            if done == 1:
+                first_step_at = now
+                step_dt = now - started
+                eta_note = "prefill+step1"
+            else:
+                step_dt = now - (last_step_at or now)
+                avg_step = (now - first_step_at) / (done - 1) if first_step_at is not None else step_dt
+                eta_note = f"step={step_dt:.2f}s, avg={avg_step:.2f}s/step, eta={avg_step * max(0, total_steps - done):.2f}s"
+            last_step_at = now
+            if done == 1 or done == total_steps or done % log_every == 0 or now - last_logged >= 5:
+                logger.info("[DENOISING] step %d/%d (%.0f%%) | elapsed=%.2fs (%s)",
+                            done, total_steps, 100 * done / total_steps, now - started, eta_note)
                 last_logged = now
             if done == total_steps:
-                logger.info("[DECODING] Denoising complete; decoding %d generated image(s)",
-                            kwargs.get("num_images_per_prompt", 1))
+                decode_started_at = now
+                denoise_span = (now - first_step_at) if first_step_at is not None else 0.0
+                logger.info("[DECODING] Denoising complete (steps 2..%d=%.2fs); VAE decoding %d image(s)...",
+                            total_steps, denoise_span, kwargs.get("num_images_per_prompt", 1))
             return callback_kwargs
 
         # Empty tensor inputs keep logging off the tensor/CPU transfer path.
@@ -658,7 +672,10 @@ def load_service(settings: Settings) -> ImageService:
         kwargs["callback_on_step_end_tensor_inputs"] = []
         try:
             with torch.inference_mode():
-                return pipe(**kwargs)
+                result = pipe(**kwargs)
+            if decode_started_at is not None:
+                logger.info("[DECODING] VAE decode complete in %.2fs", time.perf_counter() - decode_started_at)
+            return result
         except Exception:
             # Failed calls bypass the pipeline's normal hook/cache cleanup.
             for cleanup in (pipe.vae.clear_cache, pipe.maybe_free_model_hooks):

@@ -79,4 +79,5 @@ def encode_image(image: Image.Image, output_format: str, quality: int, seed: int
         "width": image.width,
         "height": image.height,
         "seed": seed,
+        "seed_str": str(seed),
     }

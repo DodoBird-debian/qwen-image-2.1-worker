@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 class RecoveryError(InputError):
     """Stored output needs operator repair, not new inference or GPU replacement."""
 
+    def __init__(self, message: str, *, code: str = "RECOVERY_CORRUPT", details=None, retryable: bool = False):
+        super().__init__(message, code=code, details=details, retryable=retryable)
+
 
 @contextmanager
 def job_lock(job, *, stop_event=None):
@@ -92,9 +95,15 @@ def _adopt_image_journals(directory, manifest, job):
                 if path.name.split('.')[0] not in {str(seed) for seed in known}]
     if not journals:
         return manifest
-    from qwen_worker.requests import GenerationRequest, MAX_SEED
+    from dataclasses import replace
+    from qwen_worker.requests import GenerationRequest
     request = GenerationRequest.parse(job.get('input', {}))
-    seeds = {(manifest['resolved_seed'] + i) % (MAX_SEED + 1) for i in range(request.num_images)}
+    if request.seeds is None:
+        request = replace(request, seed=manifest['resolved_seed'])
+    dims = manifest.get('resolved_dimensions')
+    if isinstance(dims, list) and len(dims) == 2 and all(type(x) is int for x in dims):
+        request = replace(request, width=dims[0], height=dims[1])
+    seeds = set(request.resolved_seeds())
     adopted = []
     for path in journals:
         try:

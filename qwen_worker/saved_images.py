@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 def declared_seeds(recovery, request):
-    expected = {(request.seed + i) % (MAX_SEED + 1) for i in range(request.num_images)}
+    expected = set(request.resolved_seeds())
     seeds = {entry['seed'] for entry in recovery[1]['images']} if recovery else set()
     if not seeds <= expected:
         raise RecoveryError('Saved original seeds do not match the request. Inference was not retried.')

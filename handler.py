@@ -27,7 +27,7 @@ class FlushStreamHandler(logging.StreamHandler):
 
 # Configure root logger to output unbuffered to stdout immediately
 _formatter = logging.Formatter(
-    fmt="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+    fmt="%(asctime)s.%(msecs)03d [%(levelname)s] [%(name)s] %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 _handler = FlushStreamHandler(sys.stdout)
@@ -38,6 +38,8 @@ logging.basicConfig(
     handlers=[_handler],
     force=True,
 )
+for _noisy in ("httpx", "httpcore", "urllib3", "huggingface_hub.utils._http"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger("qwen_worker.handler")
 logger.info("[STARTUP] Python process started; measuring container-side initialization")
 _sdk_started = time.perf_counter()
@@ -120,9 +122,12 @@ def handler(job, *, stop_event: threading.Event | None = None):
     except InputError as exc:
         elapsed = time.perf_counter() - t0
         logger.warning("-" * 80)
-        logger.warning("<!> [INPUT VALIDATION REJECTED] Job %s rejected in %.2fs: %s", job_id, elapsed, exc)
+        logger.warning("<!> [INPUT VALIDATION REJECTED] Job %s rejected in %.2fs [%s]: %s", job_id, elapsed, exc.code, exc)
         logger.warning("=" * 80)
-        return {"error": str(exc)}
+        payload = {"error": str(exc), "error_code": exc.code, "retryable": exc.retryable}
+        if exc.details:
+            payload["details"] = exc.details
+        return payload
     except Exception as exc:
         elapsed = time.perf_counter() - t0
         logger.error("-" * 80)
@@ -140,11 +145,18 @@ def handler(job, *, stop_event: threading.Event | None = None):
             logger.error("=" * 80)
             return {
                 "error": "CUDA out of memory. Reduce output dimensions or reference processing, or use CPU_OFFLOAD=model or CPU_OFFLOAD=sequential.",
+                "error_code": "CUDA_OOM",
+                "retryable": True,
                 "refresh_worker": True,
             }
         logger.exception("<X> [INFERENCE ERROR] Job %s failed after %.2fs: %s", job_id, elapsed, exc)
         logger.error("=" * 80)
-        return {"error": f"Inference error: {str(exc)}", "refresh_worker": True}
+        return {
+            "error": f"Inference error: {str(exc)}",
+            "error_code": "INTERNAL_ERROR",
+            "retryable": False,
+            "refresh_worker": True,
+        }
 
 
 async def serverless_handler(job):

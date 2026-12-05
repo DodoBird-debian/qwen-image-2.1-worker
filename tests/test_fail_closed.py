@@ -19,7 +19,6 @@ from PIL import Image
 
 from qwen_worker.config import Settings
 from qwen_worker.images import decode_images, encode_image
-from qwen_worker.output_budget import png_byte_bound
 from qwen_worker.preflight import IMAGE_MARKER, RequestPreflight, validate_rope_layout
 from qwen_worker.requests import GenerationRequest, InputError, MAX_SEED
 from qwen_worker.service import ImageService, OUTPUT_ENVELOPE_HEADROOM
@@ -75,7 +74,9 @@ class MalformedInputTests(unittest.TestCase):
 
     def assert_rejected_warm(self, inputs):
         result = self.handler.handler({"input": inputs})
-        self.assertEqual(set(result), {"error"})
+        self.assertNotIn("refresh_worker", result)
+        self.assertEqual(set(result), {"error", "error_code", "retryable"})
+        self.assertFalse(result["retryable"])
         self.pipeline.assert_not_called()
         result = self.handler.handler({"input": {"prompt": "valid", "width": 256, "height": 256}})
         self.assertEqual(len(result["images"]), 1)
@@ -214,9 +215,12 @@ class OutputTests(unittest.TestCase):
         self.assertEqual(calls[0]["generator"], [MAX_SEED, 0, 1, 2])
         self.assertEqual(calls[0]["num_images_per_prompt"], 4)
         self.assertEqual(len(result["images"]), 4)
-        self.assertEqual(set(result), {"model", "revision", "parameters", "images", "inference_seconds", "delivery"})
+        self.assertEqual(set(result), {
+            "model", "revision", "parameters", "images", "inference_seconds",
+            "delivery", "timings", "execution", "request_summary",
+        })
         for item in result["images"]:
-            self.assertEqual(set(item), {"image_base64", "mime_type", "width", "height", "seed"})
+            self.assertEqual(set(item), {"image_base64", "mime_type", "width", "height", "seed", "seed_str"})
             image = Image.open(io.BytesIO(base64.b64decode(item["image_base64"])))
             self.assertEqual(image.getpixel((0, 0)), (20, 40, 60, 128))
         entered.assert_called_once()
@@ -229,7 +233,8 @@ class OutputTests(unittest.TestCase):
         handler = importlib.import_module("handler")
         with patch.object(handler, "get_service", return_value=service), patch.object(handler.logger, "disabled", True):
             result = handler.handler({"input": {"prompt": "test", "width": 256, "height": 256, "num_images": 4}})
-        self.assertEqual(set(result), {"error"})
+        self.assertNotIn("refresh_worker", result)
+        self.assertEqual(result["error_code"], "SIZE_LIMIT_EXCEEDED")
         self.assertIn("inline output limit", result["error"])
         self.assertEqual(len(calls), 0)
         release.assert_called_once()
@@ -280,28 +285,11 @@ class OutputTests(unittest.TestCase):
                     with self.assertRaises(InputError):
                         service._check_output_size(result)
 
-    def test_png_bound_covers_real_flat_and_high_entropy_encodings(self):
-        for size in ((1, 1), (256, 256), (512, 256), (2752, 32), (32, 4096), (1024, 1024)):
-            for mode in ("RGB", "RGBA"):
-                for noisy in (False, True):
-                    with self.subTest(size=size, mode=mode, noisy=noisy):
-                        image = (Image.frombytes(mode, size, random.Random(42).randbytes(size[0] * size[1] * len(mode)))
-                                 if noisy else Image.new(mode, size))
-                        out = io.BytesIO()
-                        image.save(out, format="PNG")
-                        self.assertLessEqual(len(out.getvalue()), png_byte_bound(*size))
-
-    def test_unknown_encoder_settings_have_no_claimed_bound(self):
-        with patch("qwen_worker.output_budget.pillow_version", "unknown"):
-            self.assertIsNone(png_byte_bound(256, 256))
-        with patch("qwen_worker.output_budget.ImageFile.MAXBLOCK", 1):
-            self.assertIsNone(png_byte_bound(256, 256))
-
 
 class ContainerContextTests(unittest.TestCase):
     def test_required_sources_survive_dockerignore_and_private_files_do_not(self):
         text = (Path(__file__).resolve().parents[1] / ".dockerignore").read_text()
-        for path in ("qwen_worker/preflight.py", "qwen_worker/output_budget.py", "qwen_worker/transport.py", "scripts/benchmark_vram.py",
+        for path in ("qwen_worker/preflight.py", "qwen_worker/transport.py", "scripts/benchmark_vram.py",
                      "scripts/vram_matrix.py", "docs/vram/fixture.json", "docs/qwen-image-2.1-spec.json"):
             self.assertTrue(docker_context_includes(path, text), path)
         for path in (".env", "notes.md", ".local-dev/verify-env/python.exe", "outputs/private.json"):

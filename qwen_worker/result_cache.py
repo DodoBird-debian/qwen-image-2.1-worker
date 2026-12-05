@@ -45,7 +45,7 @@ def _validate(output, request, model, manifest, budget, stop_event):
         raise ValueError('Cached image count is invalid')
     if json_bytes(output) > budget:
         raise ValueError('Cached response exceeds the current output budget')
-    expected = [(request.seed + i) % (MAX_SEED + 1) for i in range(request.num_images)]
+    expected = request.resolved_seeds()
     returned = set()
     formats = {'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/webp': 'WEBP'}
     for entry in images:

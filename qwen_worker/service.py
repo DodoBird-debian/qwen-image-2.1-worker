@@ -1,5 +1,6 @@
 """Request orchestration, independent of GPU loading so it can be tested on CPU."""
 
+import hashlib
 import logging
 import threading
 import time
@@ -11,7 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from qwen_worker.config import Settings
 from qwen_worker.images import decode_images, encode_image
 from qwen_worker.memory import GIB, MemoryEstimate, estimate, text_token_bound
-from qwen_worker.requests import MAX_SEED, GenerationRequest, InputError
+from qwen_worker.requests import MAX_SEED, GenerationRequest, InputError, auto_dimensions_from_reference
 from qwen_worker.transport import MAX_INLINE_BYTES, fit_output, json_bytes, seed_outcomes
 from qwen_worker.recovery import RecoveryError, open_job, save_image, atomic_write
 from qwen_worker.saved_images import declared_seeds, read_originals
@@ -90,7 +91,9 @@ class ImageService:
                     f"Request needs an estimated {required / GIB:.1f} GiB for {phase} tensors "
                     f"but only {available / GIB:.1f} GiB is available after model placement. "
                     "Use fewer references, smaller dimensions/output_resolution, a shorter prompt, "
-                    "or a GPU/offload configuration with more headroom."
+                    "or a GPU/offload configuration with more headroom.",
+                    code="VRAM_EXCEEDED",
+                    details={"phase": phase, "required_bytes": required, "available_bytes": available},
                 )
         can_parallel = request.num_images > 1 and all(
             required <= budgets[phase] for phase, required in parallel.items()
@@ -107,7 +110,8 @@ class ImageService:
         if size > min(self.settings.max_output_bytes, MAX_INLINE_BYTES) - OUTPUT_ENVELOPE_HEADROOM:
             raise InputError(
                 "Encoded images exceed the inline output limit. Use fewer images, "
-                "smaller dimensions, or JPEG when transparency is not required."
+                "smaller dimensions, or JPEG when transparency is not required.",
+                code="SIZE_LIMIT_EXCEEDED",
             )
         return size
 
@@ -179,12 +183,18 @@ class ImageService:
         if recovery:
             directory, manifest = recovery
             if "resolved_seed" in manifest:
-                if job.get('input', {}).get('seed', -1) != -1 and request.seed != manifest['resolved_seed']:
+                raw_seed = job.get('input', {}).get('seed', -1)
+                seed_specified = raw_seed != -1 and raw_seed != "-1"
+                if request.seeds is None and seed_specified and request.seed != manifest['resolved_seed']:
                     raise RecoveryError('Resolved recovery seed differs from the submitted request. Inference was not retried.')
-                request = replace(request, seed=manifest["resolved_seed"])
+                if request.seeds is None:
+                    request = replace(request, seed=manifest["resolved_seed"])
             else:
                 manifest["resolved_seed"] = request.seed
                 _commit_metadata(directory, manifest)
+            dims = manifest.get("resolved_dimensions")
+            if request.auto_aspect_ratio and isinstance(dims, list) and len(dims) == 2 and all(type(x) is int for x in dims):
+                request = replace(request, width=dims[0], height=dims[1])
         completed = declared_seeds(recovery, request)
         cache = load_result(recovery, request,
             {'id': self.settings.model_id, 'revision': self.settings.model_revision},
@@ -192,7 +202,7 @@ class ImageService:
             stop_event=stop_event)
         if cache.output is not None:
             return cache.output
-        seeds = [(request.seed + index) % (MAX_SEED + 1) for index in range(request.num_images)]
+        seeds = request.resolved_seeds()
         originals, unavailable = read_originals(recovery, request, resources, stop_event=stop_event)
         if unavailable and not originals:
             raise RecoveryError('No usable saved originals are available. Unavailable seeds: ' +
@@ -200,32 +210,87 @@ class ImageService:
         missing = [seed for seed in seeds if seed not in completed]
         needs_inference = bool(missing) and not cache.invalid and not unavailable
         if cache.invalid and not completed:
-            raise InputError('The result cache is damaged and no saved originals are available. Inference was not retried.')
-        actual_steps = self.sampling_steps or request.steps
+            raise InputError(
+                'The result cache is damaged and no saved originals are available. Inference was not retried.',
+                code='RECOVERY_CORRUPT',
+            )
+        actual_steps = len(request.sigmas) if request.sigmas else (self.sampling_steps or request.steps)
+        native_steps_override = bool(
+            not request.sigmas and self.sampling_steps and request.steps_explicit and request.steps != self.sampling_steps
+        )
         if actual_steps != request.steps:
             logger.info("Native checkpoint schedule: requested %d steps, actual %d; request passed unchanged",
                         request.steps, actual_steps)
         decoded_at = time.perf_counter()
         references = decode_images(request.images) if needs_inference else []
-        logger.info("Job %s: %dx%d, outputs=%d, steps=%d, CFG=%s, refs=%d, decode=%.3fs",
+        decode_refs_seconds = time.perf_counter() - decoded_at
+        if request.auto_aspect_ratio and references:
+            auto_w, auto_h = auto_dimensions_from_reference(*references[-1].size, request.output_resolution)
+            request = replace(request, width=auto_w, height=auto_h)
+            if recovery:
+                directory, manifest = recovery
+                if manifest.get("resolved_dimensions") != [auto_w, auto_h]:
+                    manifest["resolved_dimensions"] = [auto_w, auto_h]
+                    _commit_metadata(directory, manifest)
+        logger.info("[JOB %s] INPUT: %dx%d%s, outputs=%d, seeds=%s, steps=%d (req=%d%s), CFG=%s, format=%s(q=%d), transparent=%s(wrap=%s), refs=%d(res=%d), policy=%s, kv_cache=%s%s, decode=%.3fs",
                     job.get("id", "unspecified_job"), request.width, request.height,
-                    request.num_images, actual_steps, request.true_cfg_scale,
-                    len(references), time.perf_counter() - decoded_at)
+                    " [auto]" if request.auto_aspect_ratio else "",
+                    request.num_images, seeds, actual_steps, request.steps,
+                    f", sigmas={len(request.sigmas)}" if request.sigmas else "",
+                    request.true_cfg_scale, request.output_format, request.quality,
+                    request.transparent, request.transparent_prompt_wrap,
+                    len(references), request.output_resolution, request.delivery_policy,
+                    request.use_kv_cache,
+                    f", client_req={request.client_request_id}" if request.client_request_id else "",
+                    decode_refs_seconds)
         kwargs = {
             "prompt": request.effective_prompt, "width": request.width, "height": request.height,
-            "num_inference_steps": request.steps, "true_cfg_scale": request.true_cfg_scale,
+            "num_inference_steps": len(request.sigmas) if request.sigmas else request.steps,
+            "true_cfg_scale": request.true_cfg_scale,
             "output_resolution": request.output_resolution, "use_kv_cache": request.use_kv_cache,
         }
+        if request.sigmas:
+            kwargs["sigmas"] = list(request.sigmas)
         if references:
             kwargs["image"] = references  # One flat reference set shared by all outputs.
         if request.negative_prompt is not None:
             kwargs["negative_prompt"] = request.negative_prompt
+        request_summary = {
+            "width": request.width,
+            "height": request.height,
+            "steps_requested": request.steps,
+            "steps_executed": actual_steps,
+            "transparent": request.transparent,
+            "output_format": request.output_format,
+            "reference_count": len(request.images),
+            "delivery_policy": request.delivery_policy,
+            "prompt_sha256": hashlib.sha256(request.prompt.encode("utf-8")).hexdigest()[:16],
+        }
+        if request.client_request_id is not None:
+            request_summary["client_request_id"] = request.client_request_id
         result = {
             "model": self.settings.model_id,
             "revision": self.settings.model_revision,
             "parameters": {"num_inference_steps": actual_steps, "true_cfg_scale": request.true_cfg_scale,
-                           "output_resolution": request.output_resolution, "use_kv_cache": request.use_kv_cache},
+                           "output_resolution": request.output_resolution, "use_kv_cache": request.use_kv_cache,
+                           "transparent": request.transparent},
             "images": [],
+            "request_summary": request_summary,
+            "execution": {
+                "route": "not started",
+                "batch_plan": [],
+                "offload": self.settings.offload,
+                "cache_hit": "none",
+            },
+            "timings": {
+                "lock_wait_s": 0.0,
+                "decode_refs_s": round(decode_refs_seconds, 3),
+                "preflight_s": 0.0,
+                "inference_s": 0.0,
+                "encoding_s": 0.0,
+                "fit_s": 999.999,
+                "total_s": 9999.999,
+            },
         }
         if unavailable:
             result['delivery'] = dict(warnings=[
@@ -233,11 +298,16 @@ class ImageService:
                 '. Repair or recover the original files; no inference was retried.'],
                 recovery_errors=[dict(seed=str(seed), reason=reason) for seed, reason in unavailable.items()],
                 seeds=seed_outcomes(request, completed, set(), completed - unavailable.keys(), unavailable=unavailable))
+        if native_steps_override:
+            result.setdefault('delivery', {}).setdefault('warnings', []).append(
+                f"Model uses a native {self.sampling_steps}-step schedule; requested {request.steps} steps was overridden."
+            )
         started = time.perf_counter()
         job_id = job.get("id", "unspecified_job")
         route = "not started"
         stats = None
-        inference_seconds = encoding_seconds = 0.0
+        groups = []
+        inference_seconds = encoding_seconds = preflight_seconds = fit_seconds = 0.0
         response_bytes = 0
         succeeded = False
         stopped = False
@@ -267,7 +337,9 @@ class ImageService:
                 # A broken deployment limit must fail before any GPU work.
                 self._check_output_size({**result, "inference_seconds": 0.0})
                 if needs_inference and self.preflight is not None:
+                    preflight_at = time.perf_counter()
                     self.preflight(request, references)
+                    preflight_seconds = time.perf_counter() - preflight_at
                 # Observe available memory only after the previous job has
                 # relinquished the shared mutable pipeline.
                 can_parallel = False
@@ -323,7 +395,7 @@ class ImageService:
                                     *(self._append_images(encoded, output, group, request, originals,
                                                          recovery, recovery_errors) or [])]))
                                 if failed_seeds and not originals:
-                                    raise InputError(f"Could not encode output seeds {failed_seeds}")
+                                    raise InputError(f"Could not encode output seeds {failed_seeds}", code="ENCODING_FAILED")
                                 # Fit each pass from original encodings. A previously shrunken
                                 # image can otherwise leave a later image at full resolution.
                                 candidate = {**result, "images": encoded.copy(),
@@ -396,9 +468,37 @@ class ImageService:
                     partial=len(result["images"]) < request.num_images,
                     seeds=seed_outcomes(request, generated,
                         {image["seed"] for image in result["images"]}, saved, failed_seeds, unavailable))
-                # Repack after final warnings and per-seed recovery metadata.
+                execution = {
+                    "route": route,
+                    "batch_plan": [len(group) for group in groups],
+                    "offload": self.settings.offload,
+                    "cache_hit": "originals" if (not needs_inference and originals) else "none",
+                }
+                if isinstance(stats, dict):
+                    if "allocated" in stats:
+                        execution["peak_allocated_bytes"] = stats["allocated"]
+                    if "reserved" in stats:
+                        execution["peak_reserved_bytes"] = stats["reserved"]
+                if request.sigmas:
+                    execution["actual_sigmas"] = list(request.sigmas)
+                result["execution"] = execution
+                fit_at = time.perf_counter()
+                result["timings"] = {
+                    "lock_wait_s": round(lock_wait, 3),
+                    "decode_refs_s": round(decode_refs_seconds, 3),
+                    "preflight_s": round(preflight_seconds, 3),
+                    "inference_s": round(inference_seconds, 3),
+                    "encoding_s": round(encoding_seconds, 3),
+                    "fit_s": 999.999,
+                    "total_s": 9999.999,
+                }
+                # Repack after final warnings, per-seed metadata, and telemetry.
                 response_bytes = self._fit_output(result, originals, request,
                     generation_failed=generation_failed, stop_event=stop_event)
+                fit_seconds = time.perf_counter() - fit_at
+                result["timings"]["fit_s"] = round(fit_seconds, 3)
+                result["timings"]["total_s"] = round(time.perf_counter() - job_started, 3)
+                response_bytes = json_bytes(result)
                 if recovery and len(generated) == request.num_images and not recovery_errors and not unavailable:
                     try:
                         save_result(recovery, result, enabled=cache.writable)
@@ -419,11 +519,20 @@ class ImageService:
                         logger.exception("Post-job memory cleanup failed")
                 peaks = ("allocated=%.2f GiB, reserved=%.2f GiB" % (stats["allocated"] / GIB, stats["reserved"] / GIB)
                          if isinstance(stats, dict) and {"allocated", "reserved"} <= stats.keys() else "unavailable")
+                delivered_desc = ", ".join(
+                    f"seed={img['seed']}({img['width']}x{img['height']} {img['mime_type']})"
+                    for img in result.get("images", [])
+                ) or "none"
+                warnings_list = result.get("delivery", {}).get("warnings", [])
                 logger.log(logging.INFO if succeeded or stopped else logging.WARNING,
-                           "[JOB %s] %s: route=%s, images=%d/%d, elapsed=%.3fs, lock_wait=%.3fs, "
-                           "pipeline=%.3fs, encoding=%.3fs, peak VRAM %s, response=%d bytes",
+                           "[JOB %s] %s: route=%s, batch=%s, images=%d/%d [%s], "
+                           "elapsed=%.3fs (lock_wait=%.3fs, decode=%.3fs, preflight=%.3fs, pipeline=%.3fs, encoding=%.3fs, fit=%.3fs), "
+                           "peak VRAM %s, response=%d bytes%s",
                            job_id, "STOPPED" if stopped else "COMPLETE" if succeeded else "FAILED",
-                           route, len(result["images"]),
-                           request.num_images, time.perf_counter() - job_started, lock_wait,
-                           inference_seconds, encoding_seconds, peaks, response_bytes)
+                           route, [len(g) for g in groups], len(result["images"]),
+                           request.num_images, delivered_desc,
+                           time.perf_counter() - job_started, lock_wait, decode_refs_seconds,
+                           preflight_seconds, inference_seconds, encoding_seconds, fit_seconds,
+                           peaks, response_bytes,
+                           f", warnings={warnings_list}" if warnings_list else "")
         return result

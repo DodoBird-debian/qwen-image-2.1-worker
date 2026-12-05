@@ -91,6 +91,8 @@ def install_delivery_adapter():
                     envelope = json.loads(body)
                     output = envelope['output']
                     with repack_candidates(job, recovery, output) as (request, frames):
+                        if request.delivery_policy == 'strict':
+                            raise ValueError('HTTP 413 repacking is disabled under delivery_policy="strict"')
                         output_budget = min(5_000_000, int(len(body.encode()) * .75))
                         outer = len(json.dumps({**envelope, 'output': {}}, ensure_ascii=False).encode()) - 2
                         fit_output(output, frames, request, output_budget-outer)

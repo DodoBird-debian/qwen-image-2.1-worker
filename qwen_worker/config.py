@@ -46,11 +46,21 @@ class Settings:
         offload = os.environ.get("CPU_OFFLOAD", DEFAULT_OFFLOAD).lower()
         if offload not in OFFLOAD_MODES:
             raise ValueError("CPU_OFFLOAD must be none, text_encoder, model, or sequential")
+        max_output_bytes = cls.max_output_bytes
+        raw_max_output = os.environ.get("MAX_OUTPUT_BYTES")
+        if raw_max_output is not None and raw_max_output.strip():
+            try:
+                max_output_bytes = int(raw_max_output.strip())
+            except ValueError as exc:
+                raise ValueError("MAX_OUTPUT_BYTES must be an integer between 1 and 10000000") from exc
+            if not 1 <= max_output_bytes <= 10_000_000:
+                raise ValueError("MAX_OUTPUT_BYTES must be an integer between 1 and 10000000")
         return cls(
             model_path=os.environ.get("MODEL_PATH") or None,
             offload=offload,
             vae_tiling=_env_bool("VAE_TILING", "true"),
             memory_guard=_env_bool("MEMORY_GUARD", "true"),
+            max_output_bytes=max_output_bytes,
         )
 
 
