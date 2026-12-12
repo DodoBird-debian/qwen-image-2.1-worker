@@ -1,6 +1,7 @@
 """Durable, immutable final envelopes; these files never contain queue credentials."""
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -8,16 +9,33 @@ import tempfile
 
 from qwen_worker.recovery import atomic_write, open_job
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_ROOT = Path('/runpod-volume/qwen-recovery')
+FALLBACK_ROOT = Path('/tmp/qwen-recovery')
 MAX_BODY_BYTES = 10_064_000
 
 
 def prepare_delivery_storage():
-    """Fail before model loading/queue registration unless recovery can be committed."""
+    """Prepare durable recovery storage before model loading/queue registration.
+
+    Uses QWEN_RECOVERY_DIR when explicitly configured, /runpod-volume/qwen-recovery
+    when a RunPod Network Volume is mounted, or falls back to /tmp/qwen-recovery on
+    ephemeral/cached-model endpoints without a Network Volume.
+    """
     configured = os.environ.get('QWEN_RECOVERY_DIR')
-    if not configured and not DEFAULT_ROOT.parent.is_mount():
-        raise RuntimeError('Serverless delivery requires QWEN_RECOVERY_DIR on a private persistent shared filesystem')
-    root = Path(configured) if configured else DEFAULT_ROOT
+    if configured:
+        root = Path(configured)
+    elif DEFAULT_ROOT.parent.is_mount():
+        root = DEFAULT_ROOT
+    else:
+        root = FALLBACK_ROOT
+        logger.warning(
+            "[RECOVERY] QWEN_RECOVERY_DIR is unset and %s is not mounted; "
+            "falling back to local ephemeral storage: %s",
+            DEFAULT_ROOT.parent,
+            root,
+        )
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, probe = tempfile.mkstemp(prefix='.delivery-probe-', dir=root)
     os.close(fd)

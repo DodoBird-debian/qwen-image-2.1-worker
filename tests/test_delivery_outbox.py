@@ -150,9 +150,12 @@ class DeliveryOutboxTests(unittest.IsolatedAsyncioTestCase):
 
     def test_storage_configuration_is_checked_before_serving(self):
         with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {}, clear=True), \
-                patch('qwen_worker.outbox.DEFAULT_ROOT', Path(root) / 'absent' / 'recovery'):
-            with self.assertRaisesRegex(RuntimeError, 'persistent shared filesystem'):
-                prepare_delivery_storage()
+                patch('qwen_worker.outbox.DEFAULT_ROOT', Path(root) / 'absent' / 'recovery'), \
+                patch('qwen_worker.outbox.FALLBACK_ROOT', Path(root) / 'fallback-recovery'):
+            fallback = Path(root) / 'fallback-recovery'
+            self.assertEqual(prepare_delivery_storage(), fallback)
+            self.assertEqual(os.environ.get('QWEN_RECOVERY_DIR'), str(fallback))
+            self.assertEqual(list(fallback.iterdir()), [])
             os.environ['QWEN_RECOVERY_DIR'] = str(Path(root) / 'private-recovery')
             self.assertEqual(prepare_delivery_storage(), Path(root) / 'private-recovery')
             self.assertEqual(list((Path(root) / 'private-recovery').iterdir()), [])
