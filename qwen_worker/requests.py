@@ -17,6 +17,9 @@ ASPECT_RATIOS = {
 }
 DELIVERY_POLICIES = {"fit", "strict", "lossless_only", "no_resize", "no_partial"}
 MAX_SEED = 2**63 - 1
+# Random seeds (seed=-1) stay within IEEE-754 float64 exact integer range so
+# upstream JSON gateways (such as RunPod's /status endpoint) never round them.
+MAX_SAFE_JSON_SEED = 2**53 - 1
 MAX_INPUT_CHARS = 10_000_000
 _DECIMAL_INT = re.compile(r"^-?(?:0|[1-9][0-9]*)$")
 _CLIENT_REQUEST_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
@@ -247,7 +250,7 @@ class GenerationRequest:
         else:
             seed = parse_seed(data.get("seed", -1), "seed", allow_random=True)
             if seed == -1:
-                seed = secrets.randbelow(MAX_SEED + 1)
+                seed = secrets.randbelow(MAX_SAFE_JSON_SEED + 1)
             num_images = integer(data, "num_images", 1, 1, 4)
 
         parsed_sigmas: tuple[float, ...] | None = None
