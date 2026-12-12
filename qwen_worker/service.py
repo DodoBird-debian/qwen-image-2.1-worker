@@ -40,6 +40,23 @@ def check_stop(stop_event: threading.Event | None) -> None:
         raise GenerationStopped()
 
 
+def _is_cuda_oom(error: Exception) -> bool:
+    name = type(error).__name__
+    message = str(error).lower()
+    return "outofmemory" in name.lower() or "out of memory" in message
+
+
+def _clear_cuda_cache() -> None:
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 class ImageService:
     def __init__(
         self, pipeline, generator_factory: Callable, settings: Settings,
@@ -365,10 +382,15 @@ class ImageService:
                         except Exception:
                             logger.exception("Recovery storage failed for the fitted result")
                             recovery_errors.append("result")
-                    for index, group in enumerate(groups, 1):
+                    pending_groups = list(groups)
+                    index = 0
+                    while pending_groups:
+                        group = pending_groups.pop(0)
+                        index += 1
+                        total_groups = index + len(pending_groups)
                         check_stop(stop_event)
                         logger.info("[JOB %s] Generation pass %d/%d: %d image(s), seeds=%s",
-                                    job_id, index, len(groups), len(group), group)
+                                    job_id, index, total_groups, len(group), group)
                         pipeline_returned = False
                         try:
                             call_kwargs = dict(kwargs)
@@ -388,7 +410,7 @@ class ImageService:
                                 call_seconds = time.perf_counter() - inference_at
                                 inference_seconds += call_seconds
                             logger.info("[JOB %s] Generation pass %d/%d finished: images=%d, elapsed=%.3fs",
-                                        job_id, index, len(groups), len(group), call_seconds)
+                                        job_id, index, total_groups, len(group), call_seconds)
                             encoding_at = time.perf_counter()
                             try:
                                 failed_seeds = list(dict.fromkeys([*failed_seeds,
@@ -401,7 +423,7 @@ class ImageService:
                                 candidate = {**result, "images": encoded.copy(),
                                              "inference_seconds": round(inference_seconds, 3)}
                                 response_bytes = self._fit_output(candidate, originals, request,
-                                                                  final=index == len(groups),
+                                                                  final=not pending_groups,
                                                                   generation_failed=bool(failed_seeds), stop_event=stop_event)
                                 result = candidate
                                 failed_seeds = [seed for seed in (failed_seeds or [])
@@ -416,6 +438,18 @@ class ImageService:
                         except GenerationStopped:
                             raise
                         except Exception as error:
+                            if can_parallel and len(group) > 1 and not pipeline_returned and _is_cuda_oom(error):
+                                logger.warning(
+                                    "[JOB %s] Parallel batch=%d hit CUDA OOM; clearing CUDA cache and falling back to sequential execution",
+                                    job_id, len(group),
+                                )
+                                _clear_cuda_cache()
+                                can_parallel = False
+                                route = "sequential"
+                                warnings.append("Parallel batch hit CUDA OOM; automatically fell back to sequential generation.")
+                                pending_groups = [[seed] for seed in group] + pending_groups
+                                index = 0
+                                continue
                             if not result["images"]:
                                 raise
                             generation_failed = True
