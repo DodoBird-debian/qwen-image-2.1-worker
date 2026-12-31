@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from qwen_worker import runtime
-from qwen_worker.config import BASE_MODEL_ID, MODEL_ID, MODEL_REVISION, SUPPORTED_MODELS, Settings
+from qwen_worker.config import BASE_MODEL_ID, HERETIC_MODEL_ID, MODEL_ID, MODEL_REVISION, SUPPORTED_MODELS, TURBO_MODELS, Settings
 from test_runtime import make_snapshot
 
 
@@ -29,7 +29,7 @@ class ModelSelectionTests(unittest.TestCase):
 
     def snapshot(self, model_id, revision="d" * 40, *, root=None):
         path = (root or self.cache) / f"models--{model_id.replace('/', '--')}" / "snapshots" / revision
-        return make_snapshot(path, turbo=model_id == MODEL_ID)
+        return make_snapshot(path, turbo=model_id in TURBO_MODELS)
 
     def test_production_selects_either_cached_model_despite_stale_model_env(self):
         for model_id in SUPPORTED_MODELS:
@@ -88,7 +88,7 @@ class ModelSelectionTests(unittest.TestCase):
                 start.assert_not_called()
 
     def test_ambiguous_models_or_revisions_are_not_chosen_arbitrarily(self):
-        for second_model, second_revision in ((MODEL_ID, "e" * 40), (BASE_MODEL_ID, "e" * 40)):
+        for second_model, second_revision in ((MODEL_ID, "e" * 40), (HERETIC_MODEL_ID, "e" * 40), (BASE_MODEL_ID, "e" * 40)):
             with self.subTest(model=second_model), tempfile.TemporaryDirectory() as temp:
                 cache = Path(temp) / "hub"
                 self.snapshot(BASE_MODEL_ID, root=cache)
@@ -117,7 +117,7 @@ class ModelSelectionTests(unittest.TestCase):
     def test_explicit_local_path_detects_variant_without_fabricating_revision(self):
         for model_id in SUPPORTED_MODELS:
             with self.subTest(model=model_id):
-                path = make_snapshot(self.root / model_id.split("/")[-1], turbo=model_id == MODEL_ID)
+                path = make_snapshot(self.root / model_id.split("/")[-1], turbo=model_id in TURBO_MODELS)
                 selected = runtime.detect_cached_model(Settings(model_path=str(path)))
                 self.assertEqual(selected.model_id, model_id)
                 self.assertIsNone(selected.model_revision)

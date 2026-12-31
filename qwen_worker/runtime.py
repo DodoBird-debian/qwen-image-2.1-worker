@@ -17,7 +17,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
-from qwen_worker.config import BASE_MODEL_ID, DEFAULT_STEPS, MODEL_ID, SUPPORTED_MODELS, Settings, configure_cache
+from qwen_worker.config import BASE_MODEL_ID, DEFAULT_STEPS, MODEL_ID, SUPPORTED_MODELS, TURBO_MODELS, Settings, configure_cache
 from qwen_worker.service import ImageService, check_stop
 from qwen_worker.preflight import RequestPreflight
 
@@ -217,6 +217,12 @@ def _snapshot_identity(path: Path) -> tuple[str, str | None]:
     model_id = next((name for name in SUPPORTED_MODELS
                      if f"models--{name.replace('/', '--')}" in path.parts), None)
     if model_id is None:
+        model_id = next(
+            (name for name in sorted(SUPPORTED_MODELS, key=len, reverse=True)
+             if name.split("/")[-1] in path.parts),
+            None,
+        )
+    if model_id is None:
         model_id = MODEL_ID if index.get("sample_sigmas") is not None else BASE_MODEL_ID
     _validate_sampling_sigmas(index.get("sample_sigmas"), model_id)
     revision = path.name if re.fullmatch(r"[0-9a-fA-F]{40}", path.name) else None
@@ -387,7 +393,7 @@ def _validate_architecture(pipe) -> None:
 
 def _validate_sampling_sigmas(sigmas, model_id: str) -> int | None:
     if sigmas is None:
-        if model_id == MODEL_ID:
+        if model_id in TURBO_MODELS:
             raise ValueError("Turbo checkpoint is missing sample_sigmas; check the cached checkpoint and Diffusers pin")
         return None
     if (not isinstance(sigmas, (list, tuple)) or not sigmas
